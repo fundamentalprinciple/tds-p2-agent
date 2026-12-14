@@ -1,0 +1,27 @@
+# Secrets, backups & Telegram sessions (NEVER commit these!)
+.env
+.env.*
+!.env.example
+*.env.bak
+*.bak
+*.session
+*.session-journal
+
+# Runtime data, isolated task workspaces & logs
+data/
+workspaces/
+logs/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# Python & OS files
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+Thumbs.db
