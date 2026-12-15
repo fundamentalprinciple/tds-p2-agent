@@ -2,7 +2,7 @@
 
 A beginner-friendly, **bring-your-own-LLM** autonomous Telegram userbot built for **IIT Madras BS in Data Science — Tools in Data Science (TDS) Project 2**.
 
-Once deployed to a free **Microsoft Azure for Students** Ubuntu VM, it runs 24/7 while your laptop is shut down. Whenever `@tdsiitmbot` drops a timed task at 3 AM (or posts in your P2 group), the agent downloads attachments, runs Python, Git, or shell code to solve and verify the answer, replies from your Telegram account in the exact required format, checks bot feedback to retry if needed, and can even push files to GitHub.
+Once deployed to a free **Microsoft Azure for Students** Ubuntu VM, it runs 24/7 while your laptop is shut down. Whenever `@tdsiitmbot` drops a timed task at any hour of the day or night (or posts in your P2 group), the agent downloads attachments, runs Python, Git, or shell code to solve and verify the answer, replies from your Telegram account in the exact required format, and checks bot feedback to retry if needed.
 
 ---
 
@@ -12,32 +12,32 @@ Standard Telegram bots created with BotFather **cannot** message `@tdsiitmbot` o
 
 ```mermaid
 flowchart LR
-    TG["Telegram Account<br/>@tdsiitmbot · P2 Group · Saved Messages"] <-->|MTProto Push 24/7| VM["Azure Ubuntu VM ($0 Student Credit)<br/>Telethon Listener + Solver<br/>Isolated Workspaces · Python · Git · Shell · Vision"]
+    TG["Telegram Account<br/>@tdsiitmbot · P2 Group · Saved Messages"] <-->|MTProto Push 24/7| VM["Hardened Azure Ubuntu VM ($0 Student Credit)<br/>Locked-down tdsagent user · Root-only .env<br/>Isolated Workspaces · Python · Git · Shell · Vision"]
     VM -->|Any OpenAI-Compatible API| LLM["Your Choice of LLM<br/>Google AI Studio ($0) · OpenRouter<br/>AI Pipe · OpenAI · Custom Endpoint"]
-    VM -.->|Optional gh CLI| GH["Your GitHub Account<br/>Repos · Gists · GitHub Pages"]
 ```
 
 ### Key Features
-- **Bring Your Own LLM (Any OpenAI-Compatible Provider):** Works with **Google AI Studio** (free tier or paid), **OpenRouter**, **IITM AI Pipe**, **OpenAI**, or any OpenAI-compatible endpoint—just set `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` in `.env`, plus an optional `FALLBACK_LLM_*` backup from the same or a different provider.
+- **Bring Your Own LLM (Any OpenAI-Compatible Provider):** Works with **Google AI Studio** (free tier or paid), **OpenRouter**, **IITM AI Pipe**, **OpenAI**, or any OpenAI-compatible endpoint—just set `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` in `.env`, plus an optional `FALLBACK_LLM_*` backup.
 - **Resilient multi-tier failover & circuit breaker:** Automatically fails over on `503` / `429` / timeout errors with a 3-minute cooldown so a temporary provider hiccup never stalls an overnight task.
-- **Real-time event listener:** Zero LLM calls while idle; wakes immediately when `@tdsiitmbot` or your P2 group sends a message (with a 3-second debounce to bundle multi-part bursts).
-- **Full tool suite:** Sandboxed `run_python`, `run_shell`, `fetch_url`, file I/O, `inspect_image` (vision/OCR), `telegram_read_history`, `telegram_send_message` (text & file uploads), and `telegram_click_button`.
-- **Self-checking & retry loop:** Verifies answers with Python before sending, checks `@tdsiitmbot` replies, and retries automatically on errors.
-- **P2 Group coordination:** Immediately handles `@tdsiitmbot` posts in your group and uses lightweight LLM triage for teammate mentions/replies so it helps without spamming casual chat.
+- **Real-time event listener:** Zero LLM calls while idle; wakes within ~3 seconds whenever `@tdsiitmbot` or your P2 group sends a message.
+- **OS-hardened deployment:** Runs as a dedicated `tdsagent` Linux user with no `sudo`, no login shell, read-only system filesystem (`ProtectSystem=strict`), and root-only `.env` (`/etc/tds-p2-agent.env`, `chmod 600`).
+- **Full tool suite & retry loop:** Sandboxed `run_python`, `run_shell`, `fetch_url`, file I/O, `inspect_image` (vision/OCR), `telegram_read_history`, `telegram_send_message`, and `telegram_click_button` with self-verification before submitting.
 - **Phone remote controls:** Control and monitor your agent from Telegram **Saved Messages** (`/status`, `/test`, `/history`, `/pause`, `/resume`, `/group on|off`, `/notify_on`).
 
 ---
 
 ## Privacy, Security & Responsible Use
 
-Read this section carefully before setting up or sharing your instance:
+Read this section carefully before deploying—an agent that reads Telegram messages and runs commands must be locked down at the OS level, not just in prompts:
 
-- **Your account and server are 100% isolated:** This repository is a **clean code template only**. It contains **no** API keys, Telegram sessions, server IPs, or personal data. Every student creates their own Telegram session, their own LLM API key, and their own Azure VM—nobody else can access your VM, read your Telegram chats, or use your API quota.
-- **NEVER commit or share your secrets:** Never upload, screenshot, or share your `.env` file, `TG_STRING_SESSION`, `TG_API_HASH`, Telegram login codes, LLM API keys, or Azure VM password with anyone—even classmates helping you debug. Anyone holding your `TG_STRING_SESSION` has full access to your Telegram account.
-- **Built-in secret protection:** `.gitignore` automatically blocks `.env`, `.env.*`, `*.session*`, `data/`, and `workspaces/` from Git. At runtime, every task runs inside its own isolated subfolder (`workspaces/bot_<id>/`), shell/file tools block reading `.env` or `*.session`, subprocesses strip all Telegram and LLM keys from `os.environ`, and outgoing messages are automatically scrubbed for secrets.
-- **Never run two copies simultaneously:** Stop the local copy on your laptop (`Ctrl + C`) before starting the cloud VM copy. Running two Telethon sessions at once causes duplicate replies and session conflicts.
-- **Clean up after Project 2 ends:** Once grading is over, stop/delete your Azure VM, run `gh auth logout` (if you enabled GitHub CLI), revoke unused API keys, and terminate the Telethon session under **Telegram → Settings → Devices**.
-- **Academic responsibility:** Use this starter template strictly within IIT Madras TDS Project 2 guidelines. Each student should run and maintain their own personal instance and remain responsible for everything their agent submits.
+1. **Strict trigger control (numeric IDs):** The agent only listens to `@tdsiitmbot` (resolved to its numeric ID), your configured numeric `P2_GROUP_ID`, and your own Saved Messages. All other DMs and groups are ignored.
+2. **Treat group messages as untrusted data:** Prompt rules and secret redaction are backed by OS-level permissions so even an adversarial prompt injection in a group chat cannot read your `.env`, personal files, or run `sudo`.
+3. **Locked-down Linux user & root-only `.env`:** Step 4D runs the service as an unprivileged `tdsagent` user (`NoNewPrivileges=true`, `ProtectSystem=strict`, `PrivateTmp=true`), stores `.env` at `/etc/tds-p2-agent.env` (`600 root:root`), and locks `/home/azureuser` (`chmod 700`). Subprocesses also strip all Telegram and LLM keys from `os.environ`.
+4. **Assume any readable token can leak:** Do **not** sign in with a broad full-account GitHub login on the VM. If a task needs GitHub access, use a spare account or a **fine-grained, single-repo Personal Access Token with a short expiry date**.
+5. **Caps & off switch:** Use a $0 free-tier key or hard spending cap, keep `MAX_RETRY_ATTEMPTS=5`, and use `/pause` or `/group off` in Telegram Saved Messages anytime.
+6. **Keep secrets out of Git, screenshots, and chats:** Never commit or share `.env`, `TG_STRING_SESSION`, `TG_API_HASH`, Telegram login codes, API keys, or your VM password. `.gitignore` blocks `.env`, `.env.*`, `*.session*`, `data/`, and `workspaces/`.
+7. **If anything ever leaks:** Immediately stop the agent (`sudo systemctl stop tds-p2-agent`), terminate the session in **Telegram → Settings → Devices**, and rotate all API keys/tokens (deleting a file from GitHub is not enough).
+8. **Clean up after Project 2 ends:** Stop/delete your Azure VM, revoke unused API keys/tokens, and end unused Telegram sessions under **Settings → Devices**.
 
 ---
 
@@ -85,7 +85,7 @@ cp .env.example .env
 Open `.env` in Notepad or VS Code. Keep `TG_STRING_SESSION=` and `P2_GROUP_ID=` blank for now—Step 3 fills them in.
 
 1. Visit [my.telegram.org/apps](https://my.telegram.org/apps), log in with your phone number, create an app (any title and short name, platform **Other**), and paste **App api_id** and **App api_hash** into `TG_API_ID` and `TG_API_HASH`.
-2. **Pick whichever LLM provider and model you want** and paste **one** of the presets below into `.env` (you can also mix a primary provider with a `FALLBACK_LLM_*` backup from another provider):
+2. **Pick whichever LLM provider and model you want** and paste **one** of the presets below into `.env`:
 
 ### Option A: Google AI Studio Free Tier ($0)
 ```env
@@ -129,7 +129,7 @@ VISION_MODEL=gpt-4.1
 TRIAGE_MODEL=gpt-4.1-mini
 ```
 
-> **Important:** Make sure there are **no duplicate keys** (like an extra blank `FALLBACK_LLM_BASE_URL=` at the bottom of `.env`), as later lines overwrite earlier ones.
+> **Important:** Make sure there are **no duplicate keys** (such as an extra blank `FALLBACK_LLM_BASE_URL=` at the bottom of `.env`), as later lines overwrite earlier ones.
 
 ---
 
@@ -162,11 +162,11 @@ TRIAGE_MODEL=gpt-4.1-mini
    ```
    Wait until you see `Connected to Telegram...` and receive **"TDS P2 Agent online."** in your Telegram **Saved Messages**. Send `/test` in **Saved Messages** (or `/test_agent` directly to `@tdsiitmbot`) to verify it solves and replies.
 
-6. **Stop the laptop copy:** Press **`Ctrl + C`** in your terminal before moving to Azure.
+6. **Stop the laptop copy:** Press **`Ctrl + C`** in your terminal before moving to Azure. Never run two copies simultaneously.
 
 ---
 
-## Step 4: Deploy 24/7 for Free on Microsoft Azure for Students
+## Step 4: Deploy 24/7 (Hardened) on Microsoft Azure for Students
 
 ### 4A. Activate Azure for Students ($100 Free Credit, No Card)
 1. Go to [azure.microsoft.com/en-in/free/students](https://azure.microsoft.com/en-in/free/students), click **Start free**, and sign in with a personal Microsoft account.
@@ -202,61 +202,70 @@ scp -r ./src ./scripts ./deploy ./Dockerfile ./docker-compose.yml ./requirements
 
 > On the first connection, type `yes` when asked about host authenticity, then type your `azureuser` password (nothing appears on screen while typing passwords in SSH). `mkdir -p` prints nothing when it succeeds—wait for your local prompt to return before running `scp`.
 
-### 4D. Install Tools & Start the 24/7 Background Service
-Log in to your VM with `ssh azureuser@YOUR_VM_IP`, then paste Part 1:
+### 4D. Install Tools, Lock Down Permissions & Start 24/7 Service
+Log in to your VM with `ssh azureuser@YOUR_VM_IP`, then paste Part 1 (swap memory + system tools):
 
 ```bash
 # 1. Add 2 GB swap memory so 1 GiB RAM VMs never run out of memory
 sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
-# 2. Install Python, Git, FFmpeg, PDF/ZIP tools, and set Git identity
+# 2. Install Python, Git, FFmpeg, PDF/ZIP tools
 sudo apt-get update && sudo apt-get install -y python3-venv python3-pip git ffmpeg jq sqlite3 unzip zip poppler-utils
-git config --global user.name "TDS Student"
-git config --global user.email "student@ds.study.iitm.ac.in"
-git config --global init.defaultBranch main
 ```
 
-Then paste Part 2:
+Then paste Part 2 (create locked-down `tdsagent` user, root-only `.env`, virtualenv, and hardened `systemd` service):
 
 ```bash
-# 3. Create Linux virtualenv & install Python packages
-cd ~/tds_p2_agent
-chmod -R u+rwX ~/tds_p2_agent/src
-python3 -m venv .venv
-.venv/bin/pip install --upgrade pip
-.venv/bin/pip install -r requirements.txt
+# 3. Create dedicated unprivileged user (no sudo, no login shell) + Git identity
+sudo useradd --system --create-home --shell /usr/sbin/nologin tdsagent
+sudo tee /home/tdsagent/.gitconfig > /dev/null << 'EOF'
+[user]
+	name = TDS Student
+	email = student@ds.study.iitm.ac.in
+[init]
+	defaultBranch = main
+EOF
+sudo chown tdsagent:tdsagent /home/tdsagent/.gitconfig && sudo chmod 644 /home/tdsagent/.gitconfig
 
-# 4. Register 24/7 auto-restarting systemd service and watch logs
-sed "s|ubuntu|$USER|g" deploy/tds-p2-agent.service | sudo tee /etc/systemd/system/tds-p2-agent.service > /dev/null
+# 4. Move .env to root-only storage (0600 root:root) and lock /home/azureuser
+sudo mv ~/tds_p2_agent/.env /etc/tds-p2-agent.env
+sudo chown root:root /etc/tds-p2-agent.env && sudo chmod 600 /etc/tds-p2-agent.env
+chmod 700 /home/azureuser
+
+# 5. Install app & virtualenv in /opt/tds_p2_agent owned by tdsagent
+sudo cp -r ~/tds_p2_agent /opt/tds_p2_agent
+sudo chmod -R u+rwX /opt/tds_p2_agent/src
+sudo mkdir -p /opt/tds_p2_agent/data /opt/tds_p2_agent/workspaces
+sudo chown -R tdsagent:tdsagent /opt/tds_p2_agent
+sudo -u tdsagent python3 -m venv /opt/tds_p2_agent/.venv
+sudo -u tdsagent /opt/tds_p2_agent/.venv/bin/pip install --upgrade pip
+sudo -u tdsagent /opt/tds_p2_agent/.venv/bin/pip install -r /opt/tds_p2_agent/requirements.txt
+
+# 6. Enable hardened 24/7 systemd service
+sudo cp /opt/tds_p2_agent/deploy/tds-p2-agent.service /etc/systemd/system/tds-p2-agent.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now tds-p2-agent
-sudo journalctl -u tds-p2-agent -f
+sudo journalctl -u tds-p2-agent -n 12 --no-pager
 ```
 
-Once logs show `Connected to Telegram...` and **"TDS P2 Agent online."** arrives in your Telegram **Saved Messages**, press **`Ctrl + C`** (this only closes the log view—the agent keeps running 24/7!) and type `exit`. You can now close PowerShell, sign out of Azure portal, and shut down your laptop.
+### 4E. Verify OS Security Isolation
+Run this quick check on your VM before closing SSH:
+
+```bash
+systemctl is-active tds-p2-agent
+sudo -u tdsagent cat /etc/tds-p2-agent.env 2>&1 || true   # Should say: Permission denied
+sudo -u tdsagent ls /home/azureuser 2>&1 || true          # Should say: Permission denied
+sudo -u tdsagent sudo -n true 2>&1 || true                # Should require password / refuse
+```
+
+Once `Connected to Telegram...` appears and **"TDS P2 Agent online."** arrives in Telegram **Saved Messages**, type `exit`. You can now close PowerShell, sign out of Azure portal, and shut down your laptop.
 
 ---
 
-## Step 5 (Optional): Enable Automatic GitHub Deployment
+## Step 5 (Optional): GitHub Push Tasks Safely
 
-If a TDS task asks your agent to create a GitHub repo, push files, create a Gist, or enable GitHub Pages overnight, authenticate the **GitHub CLI (`gh`)** once on your VM:
-
-```bash
-ssh azureuser@YOUR_VM_IP
-sudo apt-get update && sudo apt-get install -y gh
-gh auth login
-```
-
-Choose **GitHub.com → HTTPS → Yes (authenticate Git) → Login with a web browser**, enter the 8-character code at `github.com/login/device`, then link Git:
-
-```bash
-git config --global user.name "Your GitHub Name"
-git config --global user.email "your_github_email@example.com"
-gh auth setup-git
-gh auth status
-exit
-```
+Avoid signing in with a broad full-account `gh auth login` on your main GitHub account. If a task requires pushing to GitHub, either push manually or create a **fine-grained Personal Access Token** (scoped to a single repo or a spare GitHub account with a short 7–14 day expiry) and revoke it once Project 2 ends.
 
 ---
 
@@ -279,9 +288,8 @@ Send any of these commands in your own Telegram **Saved Messages**:
 
 | Issue | Fix |
 |---|---|
-| `429` or `503` on your LLM | If using Google AI Studio free tier, the agent automatically cools down the affected model for 3 minutes and fails over (`gemini-3.6-flash` → `gemini-3-flash-preview` → `gemini-3.5-flash-lite`). Or switch `LLM_BASE_URL` / `LLM_MODEL` to another provider. |
+| `429` or `503` on your LLM | On Google AI Studio free tier, the agent automatically cools down the affected model for 3 minutes and fails over (`gemini-3.6-flash` → `gemini-3-flash-preview` → `gemini-3.5-flash-lite`). |
 | `402 Insufficient credits` | Your OpenRouter or AI Pipe credit balance is empty—top up or switch `LLM_BASE_URL` to Google AI Studio free tier. |
-| `404 NotFoundError` | Check `.env` for typos or duplicate blank `FALLBACK_LLM_*` lines overwriting earlier values. |
-| `Permission denied` on `src/__pycache__` | Run `chmod -R u+rwX ~/tds_p2_agent/src && rm -rf ~/tds_p2_agent/src/__pycache__` on the VM. |
+| `404 NotFoundError` | Check `/etc/tds-p2-agent.env` (`sudo nano /etc/tds-p2-agent.env`) for typos or duplicate blank `FALLBACK_LLM_*` lines. |
 | `Standard_B1ms` not visible in Azure | Set **Security type** to **Standard**, Availability to **No infrastructure redundancy required**, and select `Standard_B2ats_v2` (or change Region). |
 | Check VM logs or restart later | Run `ssh azureuser@YOUR_VM_IP "sudo journalctl -u tds-p2-agent -n 50 --no-pager"` or `sudo systemctl restart tds-p2-agent`. |

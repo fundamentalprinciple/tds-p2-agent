@@ -5,11 +5,17 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=ubuntu
-WorkingDirectory=/home/ubuntu/tds_p2_agent
-ExecStart=/home/ubuntu/tds_p2_agent/.venv/bin/python -m src.main
+User=tdsagent
+Group=tdsagent
+WorkingDirectory=/opt/tds_p2_agent
+EnvironmentFile=/etc/tds-p2-agent.env
+ExecStart=/opt/tds_p2_agent/.venv/bin/python -m src.main
 Restart=always
 RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/tds_p2_agent/data /opt/tds_p2_agent/workspaces
 StandardOutput=journal
 StandardError=journal
 Environment=PYTHONUNBUFFERED=1
