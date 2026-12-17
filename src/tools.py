@@ -215,8 +215,47 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "Optional relative path to a file inside the workspace to upload.",
                     },
+                    "mentions": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional teammate usernames to @-tag at the start of the message (only configured P2 teammates are allowed).",
+                    },
                 },
                 "required": ["chat", "text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "schedule_followup",
+            "description": (
+                "Record a persistent follow-up for a P2 group task that needs teammates' input. "
+                "The agent wakes up again when one of these teammates posts in the group (or tags you), "
+                "and sends at most 2 reminders. Call this and finish, instead of waiting with wait_seconds."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "wait_for": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Usernames of teammates whose reply or piece is needed.",
+                    },
+                    "what_is_needed": {
+                        "type": "string",
+                        "description": "Short description of the piece or action awaited.",
+                    },
+                    "check_after_seconds": {
+                        "type": "integer",
+                        "description": "Seconds before the first reminder (default 600).",
+                    },
+                    "expires_in_seconds": {
+                        "type": "integer",
+                        "description": "Seconds until the follow-up expires (default 7200, max 43200).",
+                    },
+                },
+                "required": ["wait_for", "what_is_needed"],
             },
         },
     },
@@ -307,6 +346,8 @@ class ToolExecutor:
                 result = await self._telegram_send_message(args)
             elif name == "telegram_click_button":
                 result = await self._telegram_click_button(args)
+            elif name == "schedule_followup":
+                result = await self._schedule_followup(args)
             elif name == "wait_seconds":
                 result = await self._wait_seconds(args)
             else:
@@ -492,6 +533,7 @@ class ToolExecutor:
         return {"chat": chat, "messages": messages}
 
     async def _telegram_send_message(self, args: dict[str, Any]) -> dict[str, Any]:
+        args = self._apply_mentions(args)
         chat = str(args["chat"])
         text = redact_secrets(str(args.get("text", "")), self.secrets)
         reply_to = args.get("reply_to_msg_id")
@@ -510,6 +552,40 @@ class ToolExecutor:
         )
         self.sent_messages.append({"chat": chat, "text": text, "file": str(file_path) if file_path else None})
         return resp
+
+    def _apply_mentions(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Prefix @tags for configured teammates listed in args['mentions']."""
+        raw = args.get("mentions") or []
+        if not isinstance(raw, list) or not raw:
+            return args
+        allowed = set(getattr(self.settings, "p2_teammates", []) or [])
+        text = str(args.get("text", ""))
+        tags: list[str] = []
+        for u in raw:
+            clean = str(u).strip().lstrip("@").lower()
+            if clean and clean in allowed:
+                tag = f"@{clean}"
+                if tag not in text.lower() and tag not in tags:
+                    tags.append(tag)
+        out = {k: v for k, v in args.items() if k != "mentions"}
+        if tags:
+            out["text"] = f"{' '.join(tags)} {text}".strip()
+        return out
+
+    async def _schedule_followup(self, args: dict[str, Any]) -> dict[str, Any]:
+        wait_for = [str(u).strip().lstrip("@").lower() for u in (args.get("wait_for") or []) if str(u).strip().lstrip("@")]
+        allowed = set(getattr(self.settings, "p2_teammates", []) or [])
+        if allowed:
+            wait_for = [u for u in wait_for if u in allowed]
+        what = str(args.get("what_is_needed", "")).strip()
+        if not wait_for or not what:
+            return {"error": "Need wait_for (configured teammate usernames) and what_is_needed."}
+        return await self.telegram_bridge.schedule_followup(
+            wait_for=wait_for,
+            what_is_needed=what,
+            check_after_seconds=int(args.get("check_after_seconds") or 600),
+            expires_in_seconds=int(args.get("expires_in_seconds") or 7200),
+        )
 
     async def _telegram_click_button(self, args: dict[str, Any]) -> dict[str, Any]:
         return await self.telegram_bridge.click_button(
