@@ -6,11 +6,12 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from .config import Settings
 from .llm_client import LLMClient
 from .prompts import DM_SOLVER_SYSTEM_PROMPT, GROUP_SOLVER_SYSTEM_PROMPT
+from .storage import StateStore
 from .tools import TOOL_DEFINITIONS, TelegramBridge, ToolExecutor
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ class TaskContext:
     workspace_dir: Path
     attempt_number: int = 1
     student_identity: str = ""
+    recorded_answers: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -109,10 +111,17 @@ def serialize_assistant_message(msg: Any) -> dict[str, Any]:
 class AutonomousSolver:
     """ReAct tool-calling solver loop with self-verification, deadline awareness, and feedback checking."""
 
-    def __init__(self, settings: Settings, llm_client: LLMClient, telegram_bridge: TelegramBridge) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        llm_client: LLMClient,
+        telegram_bridge: TelegramBridge,
+        store: Optional[StateStore] = None,
+    ) -> None:
         self.settings = settings
         self.llm_client = llm_client
         self.telegram_bridge = telegram_bridge
+        self.store = store
 
     async def solve(self, ctx: TaskContext) -> SolveResult:
         system_prompt = (
@@ -127,7 +136,20 @@ class AutonomousSolver:
             settings=self.settings,
             telegram_bridge=self.telegram_bridge,
             llm_client=self.llm_client,
+            store=self.store,
+            task_id=ctx.task_id,
+            start_time=start_time,
+            soft_budget=soft_budget,
         )
+
+        recorded_answers = list(ctx.recorded_answers)
+        if not recorded_answers and self.store is not None:
+            recorded_answers = [
+                r.to_dict()
+                for r in self.store.find_recorded_answers(
+                    limit=10, max_age_seconds=21600, include_rejected=True
+                )
+            ]
 
         user_payload = {
             "task_id": ctx.task_id,
@@ -137,6 +159,7 @@ class AutonomousSolver:
             "p2_group_configured": self.settings.p2_group_id is not None,
             "soft_time_budget_seconds": soft_budget,
             "downloaded_attachments_in_workspace": ctx.attachments,
+            "recorded_answers": recorded_answers,
             "new_incoming_messages": ctx.trigger_messages,
             "recent_chat_context": ctx.recent_history,
         }

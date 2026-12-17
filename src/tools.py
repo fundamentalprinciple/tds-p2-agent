@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Optional, Protocol
 
@@ -18,10 +21,27 @@ from .security import (
     resolve_workspace_path,
     sanitized_subprocess_env,
 )
+from .storage import StateStore, normalize_answer_key
 
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_OUTPUT_CHARS = 18000
+_ANSWER_COMMAND_RE = re.compile(
+    r"^\s*/answer(?:@[A-Za-z0-9_]+)?\s+([^\s]+)\s+(.+?)\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def extract_answer_command(text: str) -> Optional[tuple[str, str]]:
+    """Extract (task_slug, value) from a `/answer[@bot] <slug> <value>` submission."""
+    m = _ANSWER_COMMAND_RE.match(text or "")
+    if not m:
+        return None
+    slug = m.group(1).strip()
+    value = m.group(2).strip()
+    if not slug or not value:
+        return None
+    return slug, value
 
 
 class TelegramBridge(Protocol):
@@ -242,13 +262,67 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "wait_seconds",
-            "description": "Pause briefly (1 to 20 seconds) to wait for @tdsiitmbot or P2 teammates to reply before checking history.",
+            "description": (
+                "Pause briefly (1 to 20 seconds) to wait for @tdsiitmbot or P2 teammates to reply before checking history. "
+                "Bounded per solve; do not loop endlessly."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "seconds": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
                 },
                 "required": ["seconds"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_answer",
+            "description": (
+                "Persist a computed, agreed, or confirmed answer for a task key or slug so future steps and retries "
+                "reuse it without conflicting answers or duplicate submissions."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": "Task slug or normalized question/agreement key (e.g. 'agree-round-1' or task_id).",
+                    },
+                    "value": {"type": "string", "description": "The answer or agreed value to record."},
+                    "status": {
+                        "type": "string",
+                        "enum": ["proposed", "agreed", "recorded", "submitted", "confirmed", "rejected"],
+                        "default": "recorded",
+                    },
+                    "notes": {"type": "string", "description": "Optional short note (e.g. consensus count or source)."},
+                },
+                "required": ["key", "value"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_recorded_answer",
+            "description": (
+                "Look up an already-recorded or agreed answer by task key/slug, "
+                "or list recent recorded answers when key is omitted."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": "Task slug or key to look up. Omit or pass empty string to list recent recorded answers.",
+                    },
+                    "include_rejected": {
+                        "type": "boolean",
+                        "description": "Whether to include previously rejected answers.",
+                        "default": False,
+                    },
+                },
             },
         },
     },
@@ -265,26 +339,48 @@ def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
 class ToolExecutor:
     """Executes solver tools safely within a per-task workspace directory."""
 
+    MAX_WAITS_PER_SOLVE = 4
+    MAX_CONSECUTIVE_WAITS = 2
+    MAX_TOTAL_WAIT_SECONDS = 60
+
     def __init__(
         self,
         workspace_dir: Path,
         settings: Settings,
         telegram_bridge: TelegramBridge,
         llm_client: LLMClient,
+        store: Optional[StateStore] = None,
+        task_id: str = "",
+        start_time: Optional[float] = None,
+        soft_budget: Optional[int] = None,
     ) -> None:
         self.workspace_dir = workspace_dir.resolve()
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
         self.settings = settings
         self.telegram_bridge = telegram_bridge
         self.llm_client = llm_client
+        self.store = store
+        self.task_id = task_id
+        self.start_time = start_time
+        self.soft_budget = soft_budget
         self.secrets = settings.secret_values()
         self.sent_messages: list[dict[str, Any]] = []
+        self._sent_keys: set[tuple[str, str, Optional[int], str]] = set()
+        self._memory_answers: dict[str, dict[str, Any]] = {}
+        self._wait_calls = 0
+        self._consecutive_waits = 0
+        self._total_waited_seconds = 0
+        self._last_history_signatures: dict[str, str] = {}
+        self._unchanged_history_streak: dict[str, int] = {}
 
     async def execute(self, name: str, raw_args: str | dict[str, Any]) -> str:
         try:
             args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args or {})
         except json.JSONDecodeError as exc:
             return json.dumps({"error": f"Invalid JSON tool arguments: {exc}"})
+
+        if name != "wait_seconds":
+            self._consecutive_waits = 0
 
         try:
             if name == "run_python":
@@ -309,6 +405,10 @@ class ToolExecutor:
                 result = await self._telegram_click_button(args)
             elif name == "wait_seconds":
                 result = await self._wait_seconds(args)
+            elif name == "record_answer":
+                result = self._record_answer(args)
+            elif name == "get_recorded_answer":
+                result = self._get_recorded_answer(args)
             else:
                 result = {"error": f"Unknown tool: {name}"}
         except Exception as exc:
@@ -489,12 +589,32 @@ class ToolExecutor:
             download_media=download_media,
             workspace_dir=self.workspace_dir if download_media else None,
         )
-        return {"chat": chat, "messages": messages}
+        sig_payload = json.dumps(
+            [(m.get("msg_id"), m.get("text")) for m in messages],
+            ensure_ascii=False,
+            default=str,
+        )
+        sig = hashlib.sha1(sig_payload.encode("utf-8")).hexdigest()
+        payload: dict[str, Any] = {"chat": chat, "messages": messages}
+        if self._last_history_signatures.get(chat) == sig:
+            streak = self._unchanged_history_streak.get(chat, 0) + 1
+            self._unchanged_history_streak[chat] = streak
+            payload["unchanged"] = True
+            payload["unchanged_reads"] = streak
+            if streak >= 2:
+                payload["note"] = (
+                    "No new messages arrived in this chat. Do not keep polling with wait_seconds."
+                )
+        else:
+            self._last_history_signatures[chat] = sig
+            self._unchanged_history_streak[chat] = 0
+        return payload
 
     async def _telegram_send_message(self, args: dict[str, Any]) -> dict[str, Any]:
         chat = str(args["chat"])
         text = redact_secrets(str(args.get("text", "")), self.secrets)
         reply_to = args.get("reply_to_msg_id")
+        reply_to_int = int(reply_to) if reply_to is not None else None
         file_path_arg = args.get("file_path")
         file_path: Optional[Path] = None
         if file_path_arg:
@@ -502,13 +622,40 @@ class ToolExecutor:
             if not file_path.exists():
                 return {"error": f"Attachment file not found in workspace: {file_path_arg}"}
 
+        dedup_key = (chat, text.strip(), reply_to_int, str(file_path) if file_path else "")
+        if dedup_key in self._sent_keys:
+            return {
+                "status": "skipped_duplicate",
+                "chat": chat,
+                "reason": "Identical message already sent in this solve.",
+            }
+
+        parsed_answer = extract_answer_command(text)
+        if parsed_answer and self.store is not None:
+            slug, val = parsed_answer
+            existing = self.store.get_recorded_answer(slug)
+            if existing is not None and existing.status == "confirmed" and existing.answer_value.strip() == val.strip():
+                return {
+                    "status": "skipped_already_recorded",
+                    "chat": chat,
+                    "answer_key": existing.answer_key,
+                    "answer_value": existing.answer_value,
+                    "reason": "This exact answer is already confirmed/recorded.",
+                }
+
         resp = await self.telegram_bridge.send_message(
             chat=chat,
             text=text,
-            reply_to_msg_id=int(reply_to) if reply_to is not None else None,
+            reply_to_msg_id=reply_to_int,
             file_path=file_path,
         )
+        self._sent_keys.add(dedup_key)
         self.sent_messages.append({"chat": chat, "text": text, "file": str(file_path) if file_path else None})
+        if parsed_answer:
+            slug, val = parsed_answer
+            existing = self.store.get_recorded_answer(slug) if self.store is not None else None
+            if existing is None or existing.status != "confirmed":
+                self._save_answer(key=slug, value=val, status="submitted", source=chat, notes="")
         return resp
 
     async def _telegram_click_button(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -521,9 +668,121 @@ class ToolExecutor:
         )
 
     async def _wait_seconds(self, args: dict[str, Any]) -> dict[str, Any]:
-        secs = min(max(int(args.get("seconds", 5)), 1), 20)
+        remaining_budget: Optional[float] = None
+        if self.start_time is not None and self.soft_budget is not None:
+            remaining_budget = self.soft_budget - (time.monotonic() - self.start_time)
+
+        if (
+            self._wait_calls >= self.MAX_WAITS_PER_SOLVE
+            or self._consecutive_waits >= self.MAX_CONSECUTIVE_WAITS
+            or self._total_waited_seconds >= self.MAX_TOTAL_WAIT_SECONDS
+            or (remaining_budget is not None and remaining_budget <= 15)
+        ):
+            return {
+                "waited_seconds": 0,
+                "limit_reached": True,
+                "waits_used": self._wait_calls,
+                "total_waited_seconds": self._total_waited_seconds,
+                "note": (
+                    "Wait limit reached for this run. Do not wait again; "
+                    "use current history and recorded answers to submit or finish."
+                ),
+            }
+
+        requested = min(max(int(args.get("seconds", 5)), 1), 20)
+        budget_left = self.MAX_TOTAL_WAIT_SECONDS - self._total_waited_seconds
+        secs = min(requested, budget_left)
+        if remaining_budget is not None:
+            secs = min(secs, max(1, int(remaining_budget - 10)))
+
         await asyncio.sleep(secs)
-        return {"waited_seconds": secs}
+        self._wait_calls += 1
+        self._consecutive_waits += 1
+        self._total_waited_seconds += secs
+        return {
+            "waited_seconds": secs,
+            "waits_used": self._wait_calls,
+            "waits_remaining": max(0, self.MAX_WAITS_PER_SOLVE - self._wait_calls),
+        }
+
+    def _save_answer(
+        self,
+        key: str,
+        value: str,
+        status: str = "recorded",
+        source: str = "solver",
+        notes: str = "",
+    ) -> dict[str, Any]:
+        if self.store is not None:
+            rec = self.store.record_answer(
+                answer_key=key,
+                answer_value=value,
+                status=status,
+                source=source,
+                task_id=self.task_id,
+                notes=notes,
+            )
+            return rec.to_dict()
+
+        norm_key = normalize_answer_key(key)
+        if not norm_key:
+            raise ValueError("key must not be empty")
+        prev = self._memory_answers.get(norm_key, {})
+        record = {
+            "answer_key": norm_key,
+            "answer_value": value,
+            "status": status,
+            "source": source,
+            "task_id": self.task_id or prev.get("task_id", ""),
+            "notes": notes or prev.get("notes", ""),
+            "updated_at": time.time(),
+        }
+        self._memory_answers[norm_key] = record
+        return record
+
+    def _record_answer(self, args: dict[str, Any]) -> dict[str, Any]:
+        key = str(args.get("key", "")).strip()
+        value = str(args.get("value", "")).strip()
+        if not key or not value:
+            return {"error": "Both 'key' and 'value' are required."}
+        status = str(args.get("status", "recorded")).strip().lower() or "recorded"
+        notes = str(args.get("notes", "")).strip()
+        saved = self._save_answer(key=key, value=value, status=status, source="solver", notes=notes)
+        return {"status": "ok", "recorded_answer": saved}
+
+    def _get_recorded_answer(self, args: dict[str, Any]) -> dict[str, Any]:
+        key = str(args.get("key", "")).strip()
+        include_rejected = bool(args.get("include_rejected", False))
+        if self.store is not None:
+            if key:
+                exact = self.store.get_recorded_answer(key, include_rejected=include_rejected)
+                if exact is not None:
+                    return {"found": True, "recorded_answer": exact.to_dict(), "matches": [exact.to_dict()]}
+                matches = [
+                    r.to_dict()
+                    for r in self.store.find_recorded_answers(
+                        query=key, limit=10, include_rejected=include_rejected
+                    )
+                ]
+                return {"found": bool(matches), "matches": matches}
+            recent = [
+                r.to_dict()
+                for r in self.store.find_recorded_answers(limit=10, include_rejected=include_rejected)
+            ]
+            return {"found": bool(recent), "matches": recent}
+
+        if key:
+            norm_key = normalize_answer_key(key)
+            rec = self._memory_answers.get(norm_key)
+            if rec and (include_rejected or rec.get("status") != "rejected"):
+                return {"found": True, "recorded_answer": rec, "matches": [rec]}
+            return {"found": False, "matches": []}
+        records = [
+            r
+            for r in self._memory_answers.values()
+            if include_rejected or r.get("status") != "rejected"
+        ]
+        return {"found": bool(records), "matches": records[:10]}
 
     def _workspace_listing(self) -> list[str]:
         files = []
