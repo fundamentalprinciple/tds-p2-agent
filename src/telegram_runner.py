@@ -30,6 +30,20 @@ COMPLETION_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
+# Patterns indicating an answer is already recorded / submitted / locked in
+ALREADY_RECORDED_PATTERNS = re.compile(
+    r"\b(already\s+(?:been\s+)?(?:recorded|submitted|answered|registered|locked(?:\s+in)?)|"
+    r"answer\s+(?:is\s+|has\s+)?already\s+(?:been\s+)?recorded|"
+    r"duplicate\s+submission)\b",
+    re.IGNORECASE,
+)
+
+_RECORDED_KEY_VALUE_RE = re.compile(
+    r"(?:answer|value)\s+(?:for\s+)?[`'\"]?([a-z0-9][a-z0-9_-]{1,59})[`'\"]?\s+"
+    r"(?:is\s+)?(?:already\s+)?(?:recorded|confirmed)\s*(?::|as|=)\s*[`'\"]?([^\n`'\"]{1,120})",
+    re.IGNORECASE,
+)
+
 # Patterns indicating a message really is a new task (has a submission instruction)
 NEW_TASK_PATTERNS = re.compile(
     r"(/test_agent|within\s+\d+\s*min|\bmarks?\b|write this exact line|"
@@ -87,7 +101,12 @@ class TelegramAgentRunner:
         self.settings = settings
         self.store = store
         self.llm = LLMClient(settings)
-        self.solver = AutonomousSolver(settings=settings, llm_client=self.llm, telegram_bridge=self)
+        self.solver = AutonomousSolver(
+            settings=settings,
+            llm_client=self.llm,
+            telegram_bridge=self,
+            store=self.store,
+        )
 
         self.client = TelegramClient(
             StringSession(settings.tg_string_session),
@@ -259,6 +278,46 @@ class TelegramAgentRunner:
 
             # Check if this is purely a completion/confirmation message with no follow-up task
             active_task = self.store.get_latest_active_task("bot", max_age_seconds=1800)
+            recent_task = self.store.get_latest_task("bot", max_age_seconds=1800)
+
+            looks_like_explicit_new_task = bool(
+                re.search(
+                    r"(/test_agent|within\s+\d+\s*min|\bnew\s+task\b)",
+                    combined_text,
+                    re.IGNORECASE,
+                )
+            )
+            if (
+                not has_media
+                and not has_buttons
+                and ALREADY_RECORDED_PATTERNS.search(combined_text)
+                and not RETRY_PATTERNS.search(combined_text)
+                and not SUBMIT_IN_GROUP_PATTERNS.search(combined_text)
+                and not looks_like_explicit_new_task
+                and "?" not in combined_text
+                and len(combined_text) < 400
+            ):
+                for m in unprocessed:
+                    self.store.mark_processed(self.bot_id, m.id)
+                target_task = active_task or recent_task
+                target_task_id = target_task.task_id if target_task else ""
+                self._confirm_recorded_answers_from_text(
+                    combined_text, task_id=target_task_id, source="bot"
+                )
+                if target_task:
+                    self.store.update_task_status(
+                        target_task.task_id, "completed", combined_text[:200]
+                    )
+                logger.info(
+                    "Bot reported already-recorded answer (%s): %s",
+                    target_task_id or "no_active_task",
+                    combined_text[:120],
+                )
+                await self._notify_saved_messages(
+                    f"[{target_task_id or 'bot'}] @tdsiitmbot already recorded:\n{combined_text[:500]}"
+                )
+                return
+
             if (
                 active_task
                 and not has_media
@@ -270,14 +329,15 @@ class TelegramAgentRunner:
             ):
                 for m in unprocessed:
                     self.store.mark_processed(self.bot_id, m.id)
+                self._confirm_recorded_answers_from_text(
+                    combined_text, task_id=active_task.task_id, source="bot"
+                )
                 self.store.update_task_status(active_task.task_id, "completed", combined_text[:200])
                 logger.info("Bot confirmed task %s: %s", active_task.task_id, combined_text[:120])
                 await self._notify_saved_messages(
                     f"[{active_task.task_id}] @tdsiitmbot update:\n{combined_text[:500]}"
                 )
                 return
-
-            recent_task = self.store.get_latest_task("bot", max_age_seconds=1800)
 
             # Result/status replies (e.g., "Marks added: 0 / No answer was received") start no solver
             if (
@@ -340,6 +400,13 @@ class TelegramAgentRunner:
                     return
                 task_id = active_task.task_id
                 workspace_dir = Path(active_task.workspace_dir)
+                if RETRY_PATTERNS.search(combined_text):
+                    self.store.update_task_answers_status(
+                        task_id,
+                        "rejected",
+                        from_statuses=("submitted", "agreed", "recorded"),
+                        notes=combined_text[:200],
+                    )
                 attempt_num = self.store.increment_attempt(task_id, status="retrying")
             else:
                 normalized = re.sub(r"\s+", " ", combined_text).strip().lower()
@@ -377,6 +444,12 @@ class TelegramAgentRunner:
             attachments = await self._download_batch_media(unprocessed, workspace_dir)
             trigger_payload = [self._serialize_message(m) for m in unprocessed]
             recent_history = await self.read_history("bot", limit=12, download_media=False)
+            recorded_answers = [
+                r.to_dict()
+                for r in self.store.find_recorded_answers(
+                    limit=10, max_age_seconds=21600, include_rejected=True
+                )
+            ]
 
             for m in unprocessed:
                 self.store.mark_processed(self.bot_id, m.id)
@@ -393,6 +466,7 @@ class TelegramAgentRunner:
                         workspace_dir=workspace_dir,
                         attempt_number=attempt_num,
                         student_identity=f"{self.me_name} (@{self.me_username})" if self.me_username else self.me_name,
+                        recorded_answers=recorded_answers,
                     )
                 )
                 status = "timed_out" if result.timed_out else "active"
@@ -430,18 +504,64 @@ class TelegramAgentRunner:
                 )
                 return
 
+            bot_msgs = [m for m in unprocessed if m.sender_id == self.bot_id]
+            bot_text = "\n".join((m.raw_text or "").strip() for m in bot_msgs).strip()
+            has_media = any(m.media is not None for m in bot_msgs)
+            has_buttons = any(bool(m.buttons) for m in bot_msgs)
+            is_non_actionable_bot_status = bool(
+                not has_media
+                and not has_buttons
+                and "?" not in bot_text
+                and len(bot_text) < 280
+                and (
+                    ALREADY_RECORDED_PATTERNS.search(bot_text)
+                    or COMPLETION_PATTERNS.search(bot_text)
+                    or RESULT_PATTERNS.search(bot_text)
+                )
+                and not RETRY_PATTERNS.search(bot_text)
+                and not SUBMIT_IN_GROUP_PATTERNS.search(bot_text)
+                and not re.search(
+                    r"(/answer|/test_agent|\bsubmit\b|\bnew\s+task\b|within\s+\d+\s*min|\bagree\b|\bconsensus\b)",
+                    bot_text,
+                    re.IGNORECASE,
+                )
+            )
+            if is_non_actionable_bot_status:
+                recent_grp_task = self.store.get_latest_task("p2_group", max_age_seconds=1800)
+                grp_task_id = recent_grp_task.task_id if recent_grp_task else ""
+                if ALREADY_RECORDED_PATTERNS.search(bot_text) or COMPLETION_PATTERNS.search(bot_text):
+                    self._confirm_recorded_answers_from_text(
+                        bot_text, task_id=grp_task_id, source="p2_group"
+                    )
+                if recent_grp_task:
+                    new_status = "closed" if RESULT_PATTERNS.search(bot_text) else "completed"
+                    self.store.update_task_status(recent_grp_task.task_id, new_status, bot_text[:200])
+                logger.info("Ignored non-actionable P2 group bot status: %s", bot_text[:120])
+                await self._notify_saved_messages(
+                    f"[{grp_task_id or 'p2_group'}] @tdsiitmbot P2 group status:\n{bot_text[:500]}"
+                )
+                return
+
             reason = "Task post from @tdsiitmbot in P2 group"
 
             root_id = unprocessed[0].id
             task_id = f"p2grp_{root_id}"
             workspace_dir = self.settings.workspaces_dir / task_id
             workspace_dir.mkdir(parents=True, exist_ok=True)
-            self.store.create_or_get_task(task_id, "p2_group", root_id, workspace_dir)
+            explicit_secs = explicit_deadline_seconds(bot_text)
+            deadline_at = time.time() + explicit_secs if explicit_secs else 0.0
+            self.store.create_or_get_task(task_id, "p2_group", root_id, workspace_dir, deadline_at=deadline_at)
             attempt_num = self.store.increment_attempt(task_id, status="active")
 
             attachments = await self._download_batch_media(unprocessed, workspace_dir)
             trigger_payload = [self._serialize_message(m) for m in unprocessed]
             recent_history = await self.read_history("p2_group", limit=15, download_media=False)
+            recorded_answers = [
+                r.to_dict()
+                for r in self.store.find_recorded_answers(
+                    limit=10, max_age_seconds=21600, include_rejected=True
+                )
+            ]
 
             logger.info("Launching P2 group solver for %s (reason: %s)", task_id, reason)
             try:
@@ -455,6 +575,7 @@ class TelegramAgentRunner:
                         workspace_dir=workspace_dir,
                         attempt_number=attempt_num,
                         student_identity=f"{self.me_name} (@{self.me_username})" if self.me_username else self.me_name,
+                        recorded_answers=recorded_answers,
                     )
                 )
                 self.store.update_task_status(task_id, "completed", result.summary[:300])
@@ -468,6 +589,39 @@ class TelegramAgentRunner:
                 logger.exception("Group solver crashed on %s", task_id)
                 self.store.update_task_status(task_id, "error", str(exc)[:300])
                 await self._notify_saved_messages(f"[{task_id}] P2 Group ERROR: {type(exc).__name__}: {exc}")
+
+    def _confirm_recorded_answers_from_text(
+        self, text: str, task_id: str = "", source: str = "bot"
+    ) -> None:
+        if task_id:
+            self.store.update_task_answers_status(
+                task_id,
+                "confirmed",
+                from_statuses=("submitted", "agreed", "recorded", "proposed"),
+                notes=text[:200],
+            )
+        lowered = text.lower()
+        for rec in self.store.find_recorded_answers(limit=15, include_rejected=False):
+            if len(rec.answer_key) >= 3 and re.search(
+                rf"(?<![a-z0-9_-]){re.escape(rec.answer_key)}(?![a-z0-9_-])",
+                lowered,
+            ):
+                self.store.update_recorded_answer_status(
+                    rec.answer_key, "confirmed", notes=text[:200]
+                )
+        match = _RECORDED_KEY_VALUE_RE.search(text)
+        if match:
+            slug = match.group(1).strip()
+            val = match.group(2).strip().rstrip(".")
+            if slug and val and not (val.startswith("<") and val.endswith(">")):
+                self.store.record_answer(
+                    answer_key=slug,
+                    answer_value=val,
+                    status="confirmed",
+                    source=source,
+                    task_id=task_id,
+                    notes=text[:200],
+                )
 
     # ------------------------------------------------------------------
     # TelegramBridge implementation for ToolExecutor
