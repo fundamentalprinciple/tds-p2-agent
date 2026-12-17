@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import time
@@ -61,12 +62,38 @@ DUPLICATE_TASK_WINDOW_SECONDS = 1800
 
 
 def _extract_buttons(msg: Message) -> list[list[str]]:
-    if not msg.buttons:
+    buttons = getattr(msg, "buttons", None)
+    if not buttons:
         return []
     rows: list[list[str]] = []
-    for row in msg.buttons:
+    for row in buttons:
         rows.append([btn.text for btn in row])
     return rows
+
+
+def _message_edit_ts(msg: Message) -> float:
+    edit_date = getattr(msg, "edit_date", None)
+    if isinstance(edit_date, datetime):
+        return edit_date.timestamp()
+    return 0.0
+
+
+def _message_content_hash(msg: Message) -> str:
+    text = (getattr(msg, "raw_text", None) or "").strip()
+    buttons = _extract_buttons(msg)
+    media = getattr(msg, "media", None)
+    file_obj = getattr(msg, "file", None)
+    media_sig = ""
+    if media is not None:
+        media_name = getattr(file_obj, "name", None) or ""
+        media_size = getattr(file_obj, "size", None) or ""
+        media_sig = f"{type(media).__name__}:{media_name}:{media_size}"
+    payload = json.dumps(
+        {"text": text, "buttons": buttons, "media": media_sig},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
 def _sanitize_filename(name: str) -> str:
@@ -77,6 +104,7 @@ def _sanitize_filename(name: str) -> str:
 @dataclass
 class _DebounceBucket:
     messages: list[Message] = field(default_factory=list)
+    edited_ids: set[int] = field(default_factory=set)
     timer_task: Optional[asyncio.Task[Any]] = None
 
 
@@ -199,7 +227,21 @@ class TelegramAgentRunner:
                 return
             self.last_bot_activity_at = time.time()
             logger.info("Incoming message #%d from @%s", msg.id, self.settings.bot_username)
-            self._schedule_debounced("bot", msg)
+            self._schedule_debounced("bot", msg, is_edit=False)
+
+        @self.client.on(events.MessageEdited(chats=[self.bot_entity], incoming=True))
+        async def _on_bot_dm_edited(event: events.MessageEdited.Event) -> None:
+            msg: Message = event.message
+            if getattr(msg, "out", False) or (
+                self.me_id and getattr(msg, "sender_id", None) == self.me_id
+            ):
+                return
+            content_hash = _message_content_hash(msg)
+            if self.store.is_revision_handled(self.bot_id, msg.id, content_hash):
+                return
+            self.last_bot_activity_at = time.time()
+            logger.info("Edited message #%d from @%s", msg.id, self.settings.bot_username)
+            self._schedule_debounced("bot", msg, is_edit=True)
 
         if self.p2_group_entity is not None:
             @self.client.on(events.NewMessage(chats=[self.p2_group_entity], incoming=True))
@@ -210,7 +252,22 @@ class TelegramAgentRunner:
                 group_chat_id = int(event.chat_id or self.p2_group_id or 0)
                 if self.store.is_processed(group_chat_id, msg.id):
                     return
-                self._schedule_debounced("p2_group", msg)
+                self._schedule_debounced("p2_group", msg, is_edit=False)
+
+            @self.client.on(events.MessageEdited(chats=[self.p2_group_entity], incoming=True))
+            async def _on_p2_group_edited(event: events.MessageEdited.Event) -> None:
+                msg: Message = event.message
+                sender_id = getattr(event, "sender_id", None)
+                if sender_id is None:
+                    sender_id = getattr(msg, "sender_id", None)
+                if sender_id != self.bot_id:
+                    return
+                group_chat_id = int(getattr(event, "chat_id", None) or self.p2_group_id or 0)
+                content_hash = _message_content_hash(msg)
+                if self.store.is_revision_handled(group_chat_id, msg.id, content_hash):
+                    return
+                logger.info("Edited message #%d from @%s in P2 group", msg.id, self.settings.bot_username)
+                self._schedule_debounced("p2_group", msg, is_edit=True)
 
         @self.client.on(events.NewMessage(chats="me"))
         async def _on_saved_messages_cmd(event: events.NewMessage.Event) -> None:
@@ -219,9 +276,18 @@ class TelegramAgentRunner:
                 return
             await self._handle_control_command(text)
 
-    def _schedule_debounced(self, chat_key: str, msg: Message) -> None:
+    def _schedule_debounced(self, chat_key: str, msg: Message, is_edit: bool = False) -> None:
         bucket = self._buckets.setdefault(chat_key, _DebounceBucket())
-        bucket.messages.append(msg)
+        replaced = False
+        for idx, existing in enumerate(bucket.messages):
+            if existing.id == msg.id:
+                bucket.messages[idx] = msg
+                replaced = True
+                break
+        if not replaced:
+            bucket.messages.append(msg)
+        if is_edit:
+            bucket.edited_ids.add(int(msg.id))
         if bucket.timer_task and not bucket.timer_task.done():
             bucket.timer_task.cancel()
         bucket.timer_task = asyncio.create_task(self._flush_after_debounce(chat_key))
@@ -236,31 +302,60 @@ class TelegramAgentRunner:
         if not bucket or not bucket.messages:
             return
         batch = bucket.messages[:]
+        edited_ids = set(bucket.edited_ids)
         bucket.messages.clear()
+        bucket.edited_ids.clear()
 
         if chat_key == "bot":
-            await self._process_bot_batch(batch)
+            await self._process_bot_batch(batch, edited_ids=edited_ids)
         elif chat_key == "p2_group":
-            await self._process_group_batch(batch)
+            await self._process_group_batch(batch, edited_ids=edited_ids)
 
-    async def _process_bot_batch(self, batch: list[Message]) -> None:
+    def _mark_messages_handled(
+        self, chat_id: int, msgs: list[Message], edited_ids: set[int]
+    ) -> dict[int, int]:
+        edit_counts: dict[int, int] = {}
+        for m in msgs:
+            self.store.mark_processed(chat_id, m.id)
+            edit_counts[m.id] = self.store.record_message_revision(
+                chat_id,
+                m.id,
+                _message_content_hash(m),
+                is_edit=(m.id in edited_ids),
+                edit_at=_message_edit_ts(m),
+            )
+        return edit_counts
+
+    async def _process_bot_batch(
+        self, batch: list[Message], *, edited_ids: Optional[set[int]] = None
+    ) -> None:
         if self.paused:
             logger.info("Agent is paused; skipping %d bot message(s).", len(batch))
             return
 
         async with self._chat_locks["bot"]:
-            unprocessed = [m for m in batch if not self.store.is_processed(self.bot_id, m.id)]
+            edited_id_set = set(edited_ids or ())
+            unprocessed: list[Message] = []
+            for m in batch:
+                if m.id in edited_id_set:
+                    if not self.store.is_revision_handled(self.bot_id, m.id, _message_content_hash(m)):
+                        unprocessed.append(m)
+                elif not self.store.is_processed(self.bot_id, m.id):
+                    unprocessed.append(m)
             if not unprocessed:
                 return
 
-            combined_text = "\n".join((m.raw_text or "").strip() for m in unprocessed).strip()
-            has_media = any(m.media is not None for m in unprocessed)
-            has_buttons = any(bool(m.buttons) for m in unprocessed)
+            has_edited = any(m.id in edited_id_set for m in unprocessed)
+            combined_text = "\n".join((getattr(m, "raw_text", None) or "").strip() for m in unprocessed).strip()
+            has_media = any(getattr(m, "media", None) is not None for m in unprocessed)
+            has_buttons = any(bool(getattr(m, "buttons", None)) for m in unprocessed)
 
             # Check if this is purely a completion/confirmation message with no follow-up task
             active_task = self.store.get_latest_active_task("bot", max_age_seconds=1800)
+            recent_task = self.store.get_latest_task("bot", max_age_seconds=1800)
+            completion_target = active_task or recent_task
             if (
-                active_task
+                completion_target is not None
                 and not has_media
                 and not has_buttons
                 and COMPLETION_PATTERNS.search(combined_text)
@@ -268,16 +363,13 @@ class TelegramAgentRunner:
                 and "?" not in combined_text
                 and len(combined_text) < 280
             ):
-                for m in unprocessed:
-                    self.store.mark_processed(self.bot_id, m.id)
-                self.store.update_task_status(active_task.task_id, "completed", combined_text[:200])
-                logger.info("Bot confirmed task %s: %s", active_task.task_id, combined_text[:120])
+                self._mark_messages_handled(self.bot_id, unprocessed, edited_id_set)
+                self.store.update_task_status(completion_target.task_id, "completed", combined_text[:200])
+                logger.info("Bot confirmed task %s: %s", completion_target.task_id, combined_text[:120])
                 await self._notify_saved_messages(
-                    f"[{active_task.task_id}] @tdsiitmbot update:\n{combined_text[:500]}"
+                    f"[{completion_target.task_id}] @tdsiitmbot update:\n{combined_text[:500]}"
                 )
                 return
-
-            recent_task = self.store.get_latest_task("bot", max_age_seconds=1800)
 
             # Result/status replies (e.g., "Marks added: 0 / No answer was received") start no solver
             if (
@@ -287,8 +379,7 @@ class TelegramAgentRunner:
                 and RESULT_PATTERNS.search(combined_text)
                 and "?" not in combined_text
             ):
-                for m in unprocessed:
-                    self.store.mark_processed(self.bot_id, m.id)
+                self._mark_messages_handled(self.bot_id, unprocessed, edited_id_set)
                 self.store.update_task_status(recent_task.task_id, "closed", combined_text[:200])
                 logger.info("Bot result message for %s: %s", recent_task.task_id, combined_text[:120])
                 await self._notify_saved_messages(
@@ -302,12 +393,22 @@ class TelegramAgentRunner:
                 and (RETRY_PATTERNS.search(combined_text) or SUBMIT_IN_GROUP_PATTERNS.search(combined_text))
             )
             looks_like_new_task = bool(NEW_TASK_PATTERNS.search(combined_text))
+            edited_known_task = any(
+                m.id in edited_id_set and self.store.get_task(f"bot_{m.id}") is not None
+                for m in unprocessed
+            )
 
-            # A bot reply that is not a new task and not a retry request is just a status
+            # A bot reply that is not a new task, edited task, or retry request is just a status
             # or chit-chat reply. Start no solver for it, or the bot talks to itself forever.
-            if not is_retry and recent_task is not None and not looks_like_new_task:
-                for m in unprocessed:
-                    self.store.mark_processed(self.bot_id, m.id)
+            if (
+                not is_retry
+                and recent_task is not None
+                and not looks_like_new_task
+                and not edited_known_task
+                and not has_media
+                and not has_buttons
+            ):
+                self._mark_messages_handled(self.bot_id, unprocessed, edited_id_set)
                 self.store.update_task_status(recent_task.task_id, "active", combined_text[:200])
                 logger.info(
                     "Bot follow-up message for %s (no new task started): %s",
@@ -321,8 +422,7 @@ class TelegramAgentRunner:
 
             if is_retry and active_task is not None:
                 if active_task.deadline_at and time.time() > active_task.deadline_at:
-                    for m in unprocessed:
-                        self.store.mark_processed(self.bot_id, m.id)
+                    self._mark_messages_handled(self.bot_id, unprocessed, edited_id_set)
                     self.store.update_task_status(active_task.task_id, "expired", combined_text[:200])
                     logger.info("Dropped retry for expired task %s", active_task.task_id)
                     await self._notify_saved_messages(
@@ -330,8 +430,7 @@ class TelegramAgentRunner:
                     )
                     return
                 if active_task.attempts >= self.settings.max_retry_attempts:
-                    for m in unprocessed:
-                        self.store.mark_processed(self.bot_id, m.id)
+                    self._mark_messages_handled(self.bot_id, unprocessed, edited_id_set)
                     self.store.update_task_status(active_task.task_id, "max_retries", combined_text[:200])
                     await self._notify_saved_messages(
                         f"[{active_task.task_id}] Reached max retries ({self.settings.max_retry_attempts}). "
@@ -350,9 +449,12 @@ class TelegramAgentRunner:
                     last_hash_at = float(last_hash_at_raw)
                 except ValueError:
                     last_hash_at = 0.0
-                if last_hash == text_hash and time.time() - last_hash_at < DUPLICATE_TASK_WINDOW_SECONDS:
-                    for m in unprocessed:
-                        self.store.mark_processed(self.bot_id, m.id)
+                if (
+                    not (has_edited and (has_media or has_buttons))
+                    and last_hash == text_hash
+                    and time.time() - last_hash_at < DUPLICATE_TASK_WINDOW_SECONDS
+                ):
+                    self._mark_messages_handled(self.bot_id, unprocessed, edited_id_set)
                     logger.info(
                         "Skipped duplicate bot task message (%s): %s",
                         last_hash[:8],
@@ -369,19 +471,29 @@ class TelegramAgentRunner:
                 workspace_dir.mkdir(parents=True, exist_ok=True)
                 explicit_secs = explicit_deadline_seconds(combined_text)
                 deadline_at = time.time() + explicit_secs if explicit_secs else 0.0
+                existing_task = self.store.get_task(task_id)
                 self.store.create_or_get_task(task_id, "bot", root_id, workspace_dir, deadline_at=deadline_at)
+                if existing_task is not None and explicit_secs is not None:
+                    self.store.update_task_deadline(task_id, deadline_at)
                 attempt_num = self.store.increment_attempt(task_id, status="active")
                 self.store.set_kv("last_bot_task_hash", text_hash)
                 self.store.set_kv("last_bot_task_hash_at", str(time.time()))
 
-            attachments = await self._download_batch_media(unprocessed, workspace_dir)
-            trigger_payload = [self._serialize_message(m) for m in unprocessed]
+            attachments = await self._download_batch_media(
+                unprocessed, workspace_dir, edited_ids=edited_id_set
+            )
+            edit_counts = self._mark_messages_handled(self.bot_id, unprocessed, edited_id_set)
+            trigger_payload = [
+                self._serialize_message(
+                    m,
+                    is_edit=(m.id in edited_id_set),
+                    edit_count=edit_counts.get(m.id, 0),
+                )
+                for m in unprocessed
+            ]
             recent_history = await self.read_history("bot", limit=12, download_media=False)
 
-            for m in unprocessed:
-                self.store.mark_processed(self.bot_id, m.id)
-
-            logger.info("Launching solver for %s (attempt %d)", task_id, attempt_num)
+            logger.info("Launching solver for %s (attempt %d, edited=%s)", task_id, attempt_num, has_edited)
             try:
                 result = await self.solver.solve(
                     TaskContext(
@@ -393,6 +505,7 @@ class TelegramAgentRunner:
                         workspace_dir=workspace_dir,
                         attempt_number=attempt_num,
                         student_identity=f"{self.me_name} (@{self.me_username})" if self.me_username else self.me_name,
+                        is_edit=has_edited,
                     )
                 )
                 status = "timed_out" if result.timed_out else "active"
@@ -407,19 +520,29 @@ class TelegramAgentRunner:
                 self.store.update_task_status(task_id, "error", str(exc)[:300])
                 await self._notify_saved_messages(f"[{task_id}] ERROR: {type(exc).__name__}: {exc}")
 
-    async def _process_group_batch(self, batch: list[Message]) -> None:
+    async def _process_group_batch(
+        self, batch: list[Message], *, edited_ids: Optional[set[int]] = None
+    ) -> None:
         if self.paused or not self.group_auto_reply or self.p2_group_id is None:
             return
 
         async with self._chat_locks["p2_group"]:
-            unprocessed = [m for m in batch if not self.store.is_processed(self.p2_group_id, m.id)]
+            edited_id_set = set(edited_ids or ())
+            unprocessed: list[Message] = []
+            for m in batch:
+                if m.id in edited_id_set:
+                    if not self.store.is_revision_handled(
+                        self.p2_group_id, m.id, _message_content_hash(m)
+                    ):
+                        unprocessed.append(m)
+                elif not self.store.is_processed(self.p2_group_id, m.id):
+                    unprocessed.append(m)
             if not unprocessed:
                 return
 
-            from_bot = any(m.sender_id == self.bot_id for m in unprocessed)
-
-            for m in unprocessed:
-                self.store.mark_processed(self.p2_group_id, m.id)
+            has_edited = any(m.id in edited_id_set for m in unprocessed)
+            from_bot = any(getattr(m, "sender_id", None) == self.bot_id for m in unprocessed)
+            edit_counts = self._mark_messages_handled(self.p2_group_id, unprocessed, edited_id_set)
 
             # Only task posts from the target bot are solved. Human chat is ignored.
             if not from_bot:
@@ -430,7 +553,33 @@ class TelegramAgentRunner:
                 )
                 return
 
-            reason = "Task post from @tdsiitmbot in P2 group"
+            combined_text = "\n".join((getattr(m, "raw_text", None) or "").strip() for m in unprocessed).strip()
+            has_media = any(getattr(m, "media", None) is not None for m in unprocessed)
+            has_buttons = any(bool(getattr(m, "buttons", None)) for m in unprocessed)
+            if (
+                not has_media
+                and not has_buttons
+                and (COMPLETION_PATTERNS.search(combined_text) or RESULT_PATTERNS.search(combined_text))
+                and not RETRY_PATTERNS.search(combined_text)
+                and not NEW_TASK_PATTERNS.search(combined_text)
+                and "?" not in combined_text
+                and len(combined_text) < 280
+            ):
+                existing_grp_task = self.store.get_task(f"p2grp_{unprocessed[0].id}")
+                if existing_grp_task is not None:
+                    status = "closed" if RESULT_PATTERNS.search(combined_text) else "completed"
+                    self.store.update_task_status(existing_grp_task.task_id, status, combined_text[:200])
+                logger.info("Bot posted/edited non-actionable group status: %s", combined_text[:120])
+                await self._notify_saved_messages(
+                    f"[P2 Group] @tdsiitmbot update:\n{combined_text[:500]}"
+                )
+                return
+
+            reason = (
+                "Edited task post from @tdsiitmbot in P2 group"
+                if has_edited
+                else "Task post from @tdsiitmbot in P2 group"
+            )
 
             root_id = unprocessed[0].id
             task_id = f"p2grp_{root_id}"
@@ -439,8 +588,17 @@ class TelegramAgentRunner:
             self.store.create_or_get_task(task_id, "p2_group", root_id, workspace_dir)
             attempt_num = self.store.increment_attempt(task_id, status="active")
 
-            attachments = await self._download_batch_media(unprocessed, workspace_dir)
-            trigger_payload = [self._serialize_message(m) for m in unprocessed]
+            attachments = await self._download_batch_media(
+                unprocessed, workspace_dir, edited_ids=edited_id_set
+            )
+            trigger_payload = [
+                self._serialize_message(
+                    m,
+                    is_edit=(m.id in edited_id_set),
+                    edit_count=edit_counts.get(m.id, 0),
+                )
+                for m in unprocessed
+            ]
             recent_history = await self.read_history("p2_group", limit=15, download_media=False)
 
             logger.info("Launching P2 group solver for %s (reason: %s)", task_id, reason)
@@ -455,6 +613,7 @@ class TelegramAgentRunner:
                         workspace_dir=workspace_dir,
                         attempt_number=attempt_num,
                         student_identity=f"{self.me_name} (@{self.me_username})" if self.me_username else self.me_name,
+                        is_edit=has_edited,
                     )
                 )
                 self.store.update_task_status(task_id, "completed", result.summary[:300])
@@ -494,10 +653,17 @@ class TelegramAgentRunner:
         output: list[dict[str, Any]] = []
         for m in ordered:
             # Mark bot replies already read inside an active solve loop so they do not re-trigger duplicates
-            if chat == "bot" and m.sender_id == self.bot_id:
+            if chat == "bot" and getattr(m, "sender_id", None) == self.bot_id:
                 self.store.mark_processed(self.bot_id, m.id)
+                self.store.record_message_revision(
+                    self.bot_id,
+                    m.id,
+                    _message_content_hash(m),
+                    is_edit=False,
+                    edit_at=_message_edit_ts(m),
+                )
             item = self._serialize_message(m)
-            if download_media and workspace_dir is not None and m.media is not None:
+            if download_media and workspace_dir is not None and getattr(m, "media", None) is not None:
                 downloaded = await self._download_single_media(m, workspace_dir)
                 if downloaded:
                     item["downloaded_file"] = downloaded
@@ -562,28 +728,42 @@ class TelegramAgentRunner:
     # ------------------------------------------------------------------
     # Media, Serialization, and Saved Messages Control Commands
     # ------------------------------------------------------------------
-    async def _download_batch_media(self, msgs: list[Message], workspace_dir: Path) -> list[str]:
+    async def _download_batch_media(
+        self,
+        msgs: list[Message],
+        workspace_dir: Path,
+        *,
+        edited_ids: Optional[set[int]] = None,
+    ) -> list[str]:
+        edited_set = edited_ids or set()
         downloaded: list[str] = []
         for m in msgs:
-            if m.media is not None:
-                rel = await self._download_single_media(m, workspace_dir)
+            if getattr(m, "media", None) is not None:
+                rel = await self._download_single_media(
+                    m, workspace_dir, overwrite=(m.id in edited_set)
+                )
                 if rel:
                     downloaded.append(rel)
         return downloaded
 
-    async def _download_single_media(self, msg: Message, workspace_dir: Path) -> Optional[str]:
+    async def _download_single_media(
+        self, msg: Message, workspace_dir: Path, *, overwrite: bool = False
+    ) -> Optional[str]:
         attach_dir = workspace_dir / "attachments"
         attach_dir.mkdir(parents=True, exist_ok=True)
         orig_name = None
-        if msg.file and msg.file.name:
-            orig_name = _sanitize_filename(msg.file.name)
+        file_obj = getattr(msg, "file", None)
+        if file_obj and getattr(file_obj, "name", None):
+            orig_name = _sanitize_filename(file_obj.name)
         else:
-            ext = (msg.file.ext if msg.file and msg.file.ext else ".bin")
+            ext = (file_obj.ext if file_obj and getattr(file_obj, "ext", None) else ".bin")
             orig_name = f"msg_{msg.id}{ext}"
 
         target = attach_dir / orig_name
         if target.exists():
-            return str(target.relative_to(workspace_dir))
+            if not overwrite:
+                return str(target.relative_to(workspace_dir))
+            target.unlink(missing_ok=True)
 
         saved = await self.client.download_media(msg, file=str(target))
         if not saved:
@@ -594,32 +774,49 @@ class TelegramAgentRunner:
         except ValueError:
             return saved_path.name
 
-    def _serialize_message(self, msg: Message) -> dict[str, Any]:
+    def _serialize_message(
+        self,
+        msg: Message,
+        *,
+        is_edit: bool = False,
+        edit_count: int = 0,
+    ) -> dict[str, Any]:
+        sender_id = getattr(msg, "sender_id", None)
+        sender = getattr(msg, "sender", None)
         sender_label = "unknown"
-        if msg.sender_id == self.me_id:
+        if sender_id == self.me_id and self.me_id:
             sender_label = f"ME ({self.me_name})"
-        elif msg.sender_id == self.bot_id:
+        elif sender_id == self.bot_id and self.bot_id:
             sender_label = f"@{self.settings.bot_username}"
-        elif msg.sender:
-            uname = getattr(msg.sender, "username", None)
-            fname = getattr(msg.sender, "first_name", None)
-            sender_label = f"{fname or ''} (@{uname})".strip() if uname else (fname or str(msg.sender_id))
-        elif msg.sender_id:
-            sender_label = str(msg.sender_id)
+        elif sender:
+            uname = getattr(sender, "username", None)
+            fname = getattr(sender, "first_name", None)
+            sender_label = f"{fname or ''} (@{uname})".strip() if uname else (fname or str(sender_id))
+        elif sender_id:
+            sender_label = str(sender_id)
 
-        ts = msg.date.astimezone(timezone.utc).isoformat() if isinstance(msg.date, datetime) else ""
-        return {
+        msg_date = getattr(msg, "date", None)
+        ts = msg_date.astimezone(timezone.utc).isoformat() if isinstance(msg_date, datetime) else ""
+        edit_date = getattr(msg, "edit_date", None)
+        edit_ts = edit_date.astimezone(timezone.utc).isoformat() if isinstance(edit_date, datetime) else ""
+        file_obj = getattr(msg, "file", None)
+        payload: dict[str, Any] = {
             "msg_id": int(msg.id),
             "sender": sender_label,
-            "is_me": msg.sender_id == self.me_id,
-            "is_bot": msg.sender_id == self.bot_id,
+            "is_me": bool(self.me_id and sender_id == self.me_id),
+            "is_bot": bool(self.bot_id and sender_id == self.bot_id),
             "timestamp_utc": ts,
-            "reply_to_msg_id": msg.reply_to_msg_id,
-            "text": (msg.raw_text or "").strip(),
-            "has_media": msg.media is not None,
-            "media_filename": msg.file.name if msg.file and msg.file.name else None,
+            "reply_to_msg_id": getattr(msg, "reply_to_msg_id", None),
+            "text": (getattr(msg, "raw_text", None) or "").strip(),
+            "has_media": getattr(msg, "media", None) is not None,
+            "media_filename": getattr(file_obj, "name", None) if file_obj else None,
             "buttons": _extract_buttons(msg),
+            "is_edit": is_edit,
+            "edit_count": edit_count,
         }
+        if edit_ts:
+            payload["edit_timestamp_utc"] = edit_ts
+        return payload
 
     async def _handle_control_command(self, text: str) -> None:
         parts = text.split()
