@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -19,6 +20,21 @@ class TaskRecord:
     created_at: float
     updated_at: float
     deadline_at: float = 0.0
+
+
+@dataclass
+class FollowupRecord:
+    id: int
+    task_id: str
+    chat_key: str
+    wait_for: list[str]
+    what_is_needed: str
+    next_check_at: float
+    expires_at: float
+    nudges_sent: int
+    status: str
+    created_at: float
+    updated_at: float
 
 
 class StateStore:
@@ -58,6 +74,20 @@ class StateStore:
             CREATE TABLE IF NOT EXISTS kv_state (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS followups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                chat_key TEXT NOT NULL,
+                wait_for_json TEXT NOT NULL,
+                what_is_needed TEXT NOT NULL,
+                next_check_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                nudges_sent INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
             """
@@ -180,6 +210,83 @@ class StateStore:
             (status, summary, summary, time.time(), task_id),
         )
         self._conn.commit()
+
+    # ---- team-task follow-ups -------------------------------------------
+    def add_followup(
+        self,
+        task_id: str,
+        chat_key: str,
+        wait_for: list[str],
+        what_is_needed: str,
+        check_after_seconds: int = 600,
+        expires_in_seconds: int = 7200,
+    ) -> int:
+        now = time.time()
+        cleaned = [u.strip().lstrip("@").lower() for u in wait_for if u and u.strip().lstrip("@")]
+        check_after = min(max(60, int(check_after_seconds)), 6 * 3600)
+        expires_in = min(max(300, int(expires_in_seconds)), 12 * 3600)
+        # one open follow-up per task: replace any older one
+        self._conn.execute(
+            "UPDATE followups SET status = 'replaced', updated_at = ? WHERE task_id = ? AND status = 'open'",
+            (now, task_id),
+        )
+        cur = self._conn.execute(
+            """
+            INSERT INTO followups (task_id, chat_key, wait_for_json, what_is_needed,
+                                   next_check_at, expires_at, nudges_sent, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, 'open', ?, ?)
+            """,
+            (task_id, chat_key, json.dumps(cleaned), what_is_needed.strip(),
+             now + check_after, now + expires_in, now, now),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid)
+
+    def open_followups(self, chat_key: Optional[str] = None) -> list[FollowupRecord]:
+        if chat_key:
+            rows = self._conn.execute(
+                "SELECT * FROM followups WHERE status = 'open' AND chat_key = ? ORDER BY next_check_at ASC",
+                (chat_key,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM followups WHERE status = 'open' ORDER BY next_check_at ASC"
+            ).fetchall()
+        return [self._row_to_followup(r) for r in rows]
+
+    def close_followup(self, followup_id: int, status: str = "closed") -> None:
+        self._conn.execute(
+            "UPDATE followups SET status = ?, updated_at = ? WHERE id = ?",
+            (status, time.time(), followup_id),
+        )
+        self._conn.commit()
+
+    def bump_nudge(self, followup_id: int, next_check_at: float) -> None:
+        self._conn.execute(
+            "UPDATE followups SET nudges_sent = nudges_sent + 1, next_check_at = ?, updated_at = ? WHERE id = ?",
+            (next_check_at, time.time(), followup_id),
+        )
+        self._conn.commit()
+
+    @staticmethod
+    def _row_to_followup(row: sqlite3.Row) -> FollowupRecord:
+        try:
+            wait_for = [str(x).lstrip("@").lower() for x in json.loads(row["wait_for_json"] or "[]") if str(x).strip()]
+        except Exception:
+            wait_for = []
+        return FollowupRecord(
+            id=int(row["id"]),
+            task_id=str(row["task_id"]),
+            chat_key=str(row["chat_key"]),
+            wait_for=wait_for,
+            what_is_needed=str(row["what_is_needed"]),
+            next_check_at=float(row["next_check_at"]),
+            expires_at=float(row["expires_at"]),
+            nudges_sent=int(row["nudges_sent"]),
+            status=str(row["status"]),
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+        )
 
     def recent_tasks(self, limit: int = 5) -> list[TaskRecord]:
         rows = self._conn.execute(

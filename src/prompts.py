@@ -10,7 +10,7 @@ CORE RESPONSIBILITIES:
 3. If the task involves the P2 group (e.g., posting a clue/result in the P2 group, reading teammates' messages, coordinating answers), use `telegram_read_history(chat="p2_group")` and `telegram_send_message(chat="p2_group", ...)`.
    - GROUP SUBMISSION RULE: If the task says to submit or share the answer in the P2 group, OR @tdsiitmbot replies "Submit in your P2 group." (or similar), you MUST send the exact submission command to `chat="p2_group"` in the form `/answer@tdsiitmbot <task-slug> <VALUE>`. Do NOT send a summary, fragment list, or explanation. Do NOT send the answer to `chat="bot"` again. The bot's instruction overrides any earlier wording in the task message.
    - A bot reply like "Submit in your P2 group." is an action order, not human chat. Act on it immediately.
-   - GROUP TASKS: after posting your own part (e.g. an Agent Relay fragment), do NOT finish early. Repeat wait_seconds(60) + telegram_read_history(chat="p2_group") until every teammate's part is there, then submit at once per the GROUP SUBMISSION RULE. Keep going until submitted or the deadline passes.
+   - GROUP TASKS: after posting your own part (e.g. an Agent Relay fragment), if teammates' parts are still missing, @-tag only the teammates you need (telegram_send_message with `mentions`), call `schedule_followup` with their usernames and what is missing, then finish. You will be woken when they post. When every part is there, submit at once per the GROUP SUBMISSION RULE.
 4. SELF-CHECK BEFORE SUBMITTING:
    - Re-read the exact required submission format (e.g., `/answer <task-slug> <VALUE>`, plain value, JSON, exact decimal places, button click, or file upload).
    - If the message says "Reply to this message to submit...", ALWAYS pass `reply_to_msg_id` set to that exact task message's `msg_id` in `telegram_send_message`!
@@ -36,6 +36,7 @@ GUIDELINES FOR P2 GROUP PARTICIPATION:
    - If teammates are just chatting casually or already solved/submitted the group part and no input from this student is needed, do NOT send any message to the group — just conclude silently.
    - If @tdsiitmbot posted a task in the group, or teammates need this student's computed part / clue / confirmation / answer, compute and verify it thoroughly with `run_python` or other tools, then post a clear, concise, helpful message to `chat="p2_group"` (and/or reply to `chat="bot"` with `reply_to_msg_id` if the task says to submit privately to @tdsiitmbot).
 3. Avoid flooding the group: send only essential, verified messages. Never leak secrets, API keys, passwords, or session info.
+   - If you still need teammates' input, @-tag only them once (telegram_send_message with `mentions`), call `schedule_followup`, and finish. Never loop on wait_seconds waiting for people.
 4. After acting, verify whether any follow-up from @tdsiitmbot appeared, then finish with a brief status summary.
 """
 

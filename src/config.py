@@ -28,6 +28,7 @@ class Settings:
 
     bot_username: str = "tdsiitmbot"
     p2_group_id: Optional[int] = None
+    p2_teammates: list[str] = field(default_factory=list)
 
     llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     llm_api_key: str = ""
@@ -114,6 +115,11 @@ class Settings:
             tg_string_session=string_session,
             bot_username=os.getenv("BOT_USERNAME", "tdsiitmbot").strip().lstrip("@"),
             p2_group_id=_parse_optional_int(os.getenv("P2_GROUP_ID")),
+            p2_teammates=[
+                u.strip().lstrip("@").lower()
+                for u in os.getenv("P2_TEAMMATES", "").split(",")
+                if u.strip().lstrip("@")
+            ],
             llm_base_url=llm_base_url,
             llm_api_key=llm_api_key,
             llm_model=llm_model,

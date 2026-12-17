@@ -26,6 +26,7 @@ class TaskContext:
     workspace_dir: Path
     attempt_number: int = 1
     student_identity: str = ""
+    configured_teammates: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -134,6 +135,7 @@ class AutonomousSolver:
             "source_chat": ctx.source_chat,
             "attempt_number": ctx.attempt_number,
             "student_identity": ctx.student_identity,
+            "configured_teammates": ctx.configured_teammates,
             "p2_group_configured": self.settings.p2_group_id is not None,
             "soft_time_budget_seconds": soft_budget,
             "downloaded_attachments_in_workspace": ctx.attachments,

@@ -114,6 +114,8 @@ class TelegramAgentRunner:
         }
         self._buckets: dict[str, _DebounceBucket] = {}
         self._catchup_task: Optional[asyncio.Task[Any]] = None
+        self._active_task_id: Optional[str] = None
+        self._reminder_task: Optional[asyncio.Task[Any]] = None
 
     @property
     def paused(self) -> bool:
@@ -188,7 +190,64 @@ class TelegramAgentRunner:
         self._catchup_task = asyncio.create_task(self._catchup_missed_messages())
 
     async def run_until_disconnected(self) -> None:
-        await self.client.run_until_disconnected()
+        if self._reminder_task is None or self._reminder_task.done():
+            self._reminder_task = asyncio.create_task(self._reminder_loop())
+        try:
+            await self.client.run_until_disconnected()
+        finally:
+            if self._reminder_task and not self._reminder_task.done():
+                self._reminder_task.cancel()
+
+    async def schedule_followup(
+        self,
+        wait_for: list[str],
+        what_is_needed: str,
+        check_after_seconds: int = 600,
+        expires_in_seconds: int = 7200,
+    ) -> dict[str, Any]:
+        """TelegramBridge hook used by the schedule_followup tool."""
+        task_id = self._active_task_id or "p2grp_followup"
+        fid = self.store.add_followup(
+            task_id=task_id,
+            chat_key="p2_group",
+            wait_for=wait_for,
+            what_is_needed=what_is_needed,
+            check_after_seconds=check_after_seconds,
+            expires_in_seconds=expires_in_seconds,
+        )
+        await self._notify_saved_messages(
+            f"[{task_id}] Waiting for {', '.join('@' + u for u in wait_for)}: {what_is_needed}"
+        )
+        return {"status": "scheduled", "followup_id": fid, "task_id": task_id, "wait_for": wait_for}
+
+    async def _reminder_loop(self) -> None:
+        """Every 60 s: expire old follow-ups; send at most 2 reminders, 30 min apart."""
+        while True:
+            try:
+                await asyncio.sleep(60)
+                if self.paused or not self.group_auto_reply or self.p2_group_entity is None:
+                    continue
+                now = time.time()
+                for fu in self.store.open_followups("p2_group"):
+                    if now >= fu.expires_at:
+                        self.store.close_followup(fu.id, status="expired")
+                        await self._notify_saved_messages(
+                            f"[{fu.task_id}] Follow-up #{fu.id} expired; still missing from "
+                            f"{', '.join('@' + u for u in fu.wait_for)}: {fu.what_is_needed}"
+                        )
+                        continue
+                    if now < fu.next_check_at or fu.nudges_sent >= 2:
+                        continue
+                    tags = [f"@{u}" for u in fu.wait_for if u in self.settings.p2_teammates]
+                    if tags:
+                        text = f"{' '.join(tags)} reminder: still waiting on {fu.what_is_needed}."
+                        safe = redact_secrets(text, self.settings.secret_values())
+                        await self.client.send_message(self.p2_group_entity, message=safe)
+                    self.store.bump_nudge(fu.id, next_check_at=now + 1800)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning("Reminder loop error: %s", exc)
 
     async def stop(self) -> None:
         if self._catchup_task and not self._catchup_task.done():
@@ -197,6 +256,8 @@ class TelegramAgentRunner:
                 await self._catchup_task
             except asyncio.CancelledError:
                 pass
+        if self._reminder_task and not self._reminder_task.done():
+            self._reminder_task.cancel()
         for bucket in self._buckets.values():
             if bucket.timer_task and not bucket.timer_task.done():
                 bucket.timer_task.cancel()
@@ -505,6 +566,7 @@ class TelegramAgentRunner:
             for m in unprocessed:
                 self.store.mark_processed(self.bot_id, m.id)
 
+            self._active_task_id = task_id
             logger.info("Launching solver for %s (attempt %d)", task_id, attempt_num)
             try:
                 result = await self.solver.solve(
@@ -517,6 +579,7 @@ class TelegramAgentRunner:
                         workspace_dir=workspace_dir,
                         attempt_number=attempt_num,
                         student_identity=f"{self.me_name} (@{self.me_username})" if self.me_username else self.me_name,
+                        configured_teammates=self.settings.p2_teammates,
                     )
                 )
                 status = "timed_out" if result.timed_out else "active"
@@ -545,28 +608,53 @@ class TelegramAgentRunner:
             for m in unprocessed:
                 self.store.mark_processed(self.p2_group_id, m.id)
 
-            # Only task posts from the target bot are solved. Human chat is ignored.
-            if not from_bot:
-                logger.info(
-                    "Ignored P2 group batch: %d message(s) not from @%s",
-                    len(unprocessed),
-                    self.settings.bot_username,
-                )
-                return
-
-            reason = "Task post from @tdsiitmbot in P2 group"
-
-            root_id = unprocessed[0].id
-            task_id = f"p2grp_{root_id}"
-            workspace_dir = self.settings.workspaces_dir / task_id
-            workspace_dir.mkdir(parents=True, exist_ok=True)
-            self.store.create_or_get_task(task_id, "p2_group", root_id, workspace_dir)
-            attempt_num = self.store.increment_attempt(task_id, status="active")
+            if from_bot:
+                reason = "Task post from @tdsiitmbot in P2 group"
+                root_id = unprocessed[0].id
+                task_id = f"p2grp_{root_id}"
+                workspace_dir = self.settings.workspaces_dir / task_id
+                workspace_dir.mkdir(parents=True, exist_ok=True)
+                self.store.create_or_get_task(task_id, "p2_group", root_id, workspace_dir)
+                attempt_num = self.store.increment_attempt(task_id, status="active")
+            else:
+                # Human messages wake the agent only for an open follow-up: the sender is a
+                # teammate we are waiting for, or the message @-mentions this student.
+                my_tag = f"@{self.me_username.lower()}" if self.me_username else ""
+                matched = None
+                for fu in self.store.open_followups("p2_group"):
+                    for m in unprocessed:
+                        sender = getattr(m, "sender", None)
+                        uname = (getattr(sender, "username", None) or "").lstrip("@").lower()
+                        text_l = (m.raw_text or "").lower()
+                        if (uname and uname in fu.wait_for) or (my_tag and my_tag in text_l):
+                            matched = fu
+                            break
+                    if matched:
+                        break
+                if matched is None:
+                    logger.info(
+                        "Ignored P2 group batch: %d message(s) not from @%s and no open follow-up",
+                        len(unprocessed),
+                        self.settings.bot_username,
+                    )
+                    return
+                self.store.close_followup(matched.id, status="resolved")
+                task_id = matched.task_id
+                workspace_dir = self.settings.workspaces_dir / task_id
+                workspace_dir.mkdir(parents=True, exist_ok=True)
+                self.store.create_or_get_task(task_id, "p2_group", unprocessed[0].id, workspace_dir)
+                attempt_num = self.store.increment_attempt(task_id, status="retrying")
+                if attempt_num > self.settings.max_retry_attempts * 3:
+                    self.store.update_task_status(task_id, "max_retries", "Too many follow-up wakes.")
+                    await self._notify_saved_messages(f"[{task_id}] Stopped: too many follow-up wakes.")
+                    return
+                reason = f"Teammate reply for follow-up #{matched.id}"
 
             attachments = await self._download_batch_media(unprocessed, workspace_dir)
             trigger_payload = [self._serialize_message(m) for m in unprocessed]
             recent_history = await self.read_history("p2_group", limit=15, download_media=False)
 
+            self._active_task_id = task_id
             logger.info("Launching P2 group solver for %s (reason: %s)", task_id, reason)
             try:
                 result = await self.solver.solve(
@@ -579,6 +667,7 @@ class TelegramAgentRunner:
                         workspace_dir=workspace_dir,
                         attempt_number=attempt_num,
                         student_identity=f"{self.me_name} (@{self.me_username})" if self.me_username else self.me_name,
+                        configured_teammates=self.settings.p2_teammates,
                     )
                 )
                 self.store.update_task_status(task_id, "completed", result.summary[:300])
