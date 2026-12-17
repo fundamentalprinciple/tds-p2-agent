@@ -49,6 +49,10 @@ class Settings:
     group_auto_reply: bool = True
     group_active_window_minutes: int = 45
 
+    catchup_enabled: bool = True
+    catchup_max_age_seconds: int = 900
+    catchup_message_limit: int = 20
+
     notify_saved_messages: bool = True
     auto_enable_bot_notifications: bool = False
 
@@ -132,6 +136,9 @@ class Settings:
             message_debounce_seconds=float(os.getenv("MESSAGE_DEBOUNCE_SECONDS", "3.0")),
             group_auto_reply=_parse_bool(os.getenv("GROUP_AUTO_REPLY"), True),
             group_active_window_minutes=int(os.getenv("GROUP_ACTIVE_WINDOW_MINUTES", "45")),
+            catchup_enabled=_parse_bool(os.getenv("CATCHUP_ENABLED"), True),
+            catchup_max_age_seconds=int(os.getenv("CATCHUP_MAX_AGE_SECONDS", "900")),
+            catchup_message_limit=int(os.getenv("CATCHUP_MESSAGE_LIMIT", "20")),
             notify_saved_messages=_parse_bool(os.getenv("NOTIFY_SAVED_MESSAGES"), True),
             auto_enable_bot_notifications=_parse_bool(
                 os.getenv("AUTO_ENABLE_BOT_NOTIFICATIONS"), False
