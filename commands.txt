@@ -1,0 +1,4 @@
+systemctl status tds-p2-agent      # is it running?
+journalctl -u tds-p2-agent -f      # live logs
+systemctl restart tds-p2-agent     # after you edit .env
+systemctl stop tds-p2-agent        # stop it

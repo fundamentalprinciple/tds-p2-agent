@@ -1,0 +1,23 @@
+[Unit]
+Description=TDS Project 2 Telegram Agent (runs from /root/tds/p2_bot/TDS-P2-Telegram-Agent as root)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/tds/p2_bot/TDS-P2-Telegram-Agent
+EnvironmentFile=/root/tds/p2_bot/TDS-P2-Telegram-Agent/.env
+ExecStart=/root/tds/p2_bot/TDS-P2-Telegram-Agent/.venv/bin/python -m src.main
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/root/tds/p2_bot/TDS-P2-Telegram-Agent
+StandardOutput=journal
+StandardError=journal
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

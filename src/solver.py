@@ -36,6 +36,22 @@ class SolveResult:
     timed_out: bool = False
 
 
+def explicit_deadline_seconds(text: str) -> int | None:
+    """Return the explicit deadline in seconds if the text names one (e.g., '10 minutes')."""
+    lower = text.lower()
+    min_match = re.search(r"\b(\d{1,3})\s*(?:min|mins|minute|minutes)\b", lower)
+    if min_match:
+        mins = int(min_match.group(1))
+        if 1 <= mins <= 60:
+            return mins * 60
+    sec_match = re.search(r"\b(\d{2,4})\s*(?:sec|secs|second|seconds)\b", lower)
+    if sec_match:
+        secs = int(sec_match.group(1))
+        if 20 <= secs <= 3600:
+            return secs
+    return None
+
+
 def estimate_deadline_seconds(text: str, default_seconds: int) -> int:
     """Detect short explicit deadlines (e.g., '5 minutes', '10 mins', '90 seconds') in task text."""
     lower = text.lower()

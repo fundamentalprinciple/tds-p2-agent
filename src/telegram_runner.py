@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -15,9 +16,8 @@ from telethon.tl.custom.message import Message
 
 from .config import Settings
 from .llm_client import LLMClient
-from .prompts import GROUP_TRIAGE_SYSTEM_PROMPT
 from .security import redact_secrets
-from .solver import AutonomousSolver, TaskContext
+from .solver import AutonomousSolver, TaskContext, explicit_deadline_seconds
 from .storage import StateStore
 
 logger = logging.getLogger(__name__)
@@ -30,11 +30,34 @@ COMPLETION_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
+# Patterns indicating a message really is a new task (has a submission instruction)
+NEW_TASK_PATTERNS = re.compile(
+    r"(/test_agent|within\s+\d+\s*min|\bmarks?\b|write this exact line|"
+    r"\bsubmit\b|\bnew task\b|\bdeadline\b|\bquestion\b|"
+    r"\b(reply|respond|send)\b[^\n]{0,40}\bwith\b)",
+    re.IGNORECASE,
+)
+
 # Patterns indicating @tdsiitmbot wants a retry / correction
 RETRY_PATTERNS = re.compile(
     r"\b(incorrect|wrong|try\s+again|invalid|mismatch|not\s+quite|failed|retry|error\s+in\s+your\s+answer)\b",
     re.IGNORECASE,
 )
+
+# Bot replies that ask the solver to submit in the P2 group
+SUBMIT_IN_GROUP_PATTERNS = re.compile(
+    r"^\s*(?:please\s+)?submit\b[^\n]{0,40}\bp2\s*group\b[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+# Bot result/status messages that are not new tasks
+RESULT_PATTERNS = re.compile(
+    r"\b(marks?\s+added|no\s+answer\s+was\s+received|game\s+or\s+action\s+is\s+unavailable|unavailable\s+here)\b",
+    re.IGNORECASE,
+)
+
+# How long the same task text is treated as a duplicate
+DUPLICATE_TASK_WINDOW_SECONDS = 1800
 
 
 def _extract_buttons(msg: Message) -> list[list[str]]:
@@ -254,9 +277,58 @@ class TelegramAgentRunner:
                 )
                 return
 
+            recent_task = self.store.get_latest_task("bot", max_age_seconds=1800)
+
+            # Result/status replies (e.g., "Marks added: 0 / No answer was received") start no solver
+            if (
+                recent_task is not None
+                and not has_media
+                and not has_buttons
+                and RESULT_PATTERNS.search(combined_text)
+                and "?" not in combined_text
+            ):
+                for m in unprocessed:
+                    self.store.mark_processed(self.bot_id, m.id)
+                self.store.update_task_status(recent_task.task_id, "closed", combined_text[:200])
+                logger.info("Bot result message for %s: %s", recent_task.task_id, combined_text[:120])
+                await self._notify_saved_messages(
+                    f"[{recent_task.task_id}] @tdsiitmbot result:\n{combined_text[:500]}"
+                )
+                return
+
             # Decide whether this continues an active retryable task or starts a new task
-            is_retry = bool(active_task and RETRY_PATTERNS.search(combined_text))
+            is_retry = bool(
+                active_task
+                and (RETRY_PATTERNS.search(combined_text) or SUBMIT_IN_GROUP_PATTERNS.search(combined_text))
+            )
+            looks_like_new_task = bool(NEW_TASK_PATTERNS.search(combined_text))
+
+            # A bot reply that is not a new task and not a retry request is just a status
+            # or chit-chat reply. Start no solver for it, or the bot talks to itself forever.
+            if not is_retry and recent_task is not None and not looks_like_new_task:
+                for m in unprocessed:
+                    self.store.mark_processed(self.bot_id, m.id)
+                self.store.update_task_status(recent_task.task_id, "active", combined_text[:200])
+                logger.info(
+                    "Bot follow-up message for %s (no new task started): %s",
+                    recent_task.task_id,
+                    combined_text[:120],
+                )
+                await self._notify_saved_messages(
+                    f"[{recent_task.task_id}] @tdsiitmbot message (no new task started):\n{combined_text[:500]}"
+                )
+                return
+
             if is_retry and active_task is not None:
+                if active_task.deadline_at and time.time() > active_task.deadline_at:
+                    for m in unprocessed:
+                        self.store.mark_processed(self.bot_id, m.id)
+                    self.store.update_task_status(active_task.task_id, "expired", combined_text[:200])
+                    logger.info("Dropped retry for expired task %s", active_task.task_id)
+                    await self._notify_saved_messages(
+                        f"[{active_task.task_id}] Task deadline passed. Dropped retry: {combined_text[:200]}"
+                    )
+                    return
                 if active_task.attempts >= self.settings.max_retry_attempts:
                     for m in unprocessed:
                         self.store.mark_processed(self.bot_id, m.id)
@@ -270,12 +342,37 @@ class TelegramAgentRunner:
                 workspace_dir = Path(active_task.workspace_dir)
                 attempt_num = self.store.increment_attempt(task_id, status="retrying")
             else:
+                normalized = re.sub(r"\s+", " ", combined_text).strip().lower()
+                text_hash = hashlib.sha1(normalized.encode("utf-8")).hexdigest()
+                last_hash = self.store.get_kv("last_bot_task_hash") or ""
+                last_hash_at_raw = self.store.get_kv("last_bot_task_hash_at") or "0"
+                try:
+                    last_hash_at = float(last_hash_at_raw)
+                except ValueError:
+                    last_hash_at = 0.0
+                if last_hash == text_hash and time.time() - last_hash_at < DUPLICATE_TASK_WINDOW_SECONDS:
+                    for m in unprocessed:
+                        self.store.mark_processed(self.bot_id, m.id)
+                    logger.info(
+                        "Skipped duplicate bot task message (%s): %s",
+                        last_hash[:8],
+                        combined_text[:120],
+                    )
+                    await self._notify_saved_messages(
+                        f"Skipped duplicate task message (same text already handled):\n{combined_text[:300]}"
+                    )
+                    return
+
                 root_id = unprocessed[0].id
                 task_id = f"bot_{root_id}"
                 workspace_dir = self.settings.workspaces_dir / task_id
                 workspace_dir.mkdir(parents=True, exist_ok=True)
-                self.store.create_or_get_task(task_id, "bot", root_id, workspace_dir)
+                explicit_secs = explicit_deadline_seconds(combined_text)
+                deadline_at = time.time() + explicit_secs if explicit_secs else 0.0
+                self.store.create_or_get_task(task_id, "bot", root_id, workspace_dir, deadline_at=deadline_at)
                 attempt_num = self.store.increment_attempt(task_id, status="active")
+                self.store.set_kv("last_bot_task_hash", text_hash)
+                self.store.set_kv("last_bot_task_hash_at", str(time.time()))
 
             attachments = await self._download_batch_media(unprocessed, workspace_dir)
             trigger_payload = [self._serialize_message(m) for m in unprocessed]
@@ -320,43 +417,20 @@ class TelegramAgentRunner:
                 return
 
             from_bot = any(m.sender_id == self.bot_id for m in unprocessed)
-            mentioned_or_replied = False
-            for m in unprocessed:
-                txt = (m.raw_text or "").lower()
-                if m.mentioned:
-                    mentioned_or_replied = True
-                if self.me_username and f"@{self.me_username.lower()}" in txt:
-                    mentioned_or_replied = True
-                if m.is_reply:
-                    replied = await m.get_reply_message()
-                    if replied and replied.sender_id == self.me_id:
-                        mentioned_or_replied = True
-
-            recently_active_bot = (
-                time.time() - self.last_bot_activity_at
-            ) <= self.settings.group_active_window_minutes * 60
-
-            should_act = from_bot
-            reason = "Direct message from @tdsiitmbot in P2 group"
-
-            if not should_act and (mentioned_or_replied or recently_active_bot):
-                serialized = [self._serialize_message(m) for m in unprocessed]
-                triage_input = (
-                    f"Student identity: {self.me_name} (@{self.me_username})\n"
-                    f"Mentioned or replied directly: {mentioned_or_replied}\n"
-                    f"Recent @tdsiitmbot DM activity: {recently_active_bot}\n"
-                    f"Incoming P2 group messages:\n{serialized}"
-                )
-                should_act, reason = await self.llm.triage_group_message(
-                    GROUP_TRIAGE_SYSTEM_PROMPT, triage_input
-                )
 
             for m in unprocessed:
                 self.store.mark_processed(self.p2_group_id, m.id)
 
-            if not should_act:
-                logger.debug("Ignored P2 group batch (%s)", reason)
+            # Only task posts from the target bot are solved. Human chat is ignored.
+            if not from_bot:
+                logger.info(
+                    "Ignored P2 group batch: %d message(s) not from @%s",
+                    len(unprocessed),
+                    self.settings.bot_username,
+                )
                 return
+
+            reason = "Task post from @tdsiitmbot in P2 group"
 
             root_id = unprocessed[0].id
             task_id = f"p2grp_{root_id}"
@@ -452,7 +526,7 @@ class TelegramAgentRunner:
                 message=safe_text,
                 reply_to=reply_to_msg_id,
             )
-        logger.info("Sent message #%d to %s (%d chars)", sent.id, chat, len(safe_text))
+        logger.info("Sent message #%d to %s (%d chars): %s", sent.id, chat, len(safe_text), safe_text[:200])
         return {"status": "sent", "chat": chat, "msg_id": int(sent.id)}
 
     async def click_button(

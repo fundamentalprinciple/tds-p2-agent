@@ -18,6 +18,7 @@ class TaskRecord:
     summary: str
     created_at: float
     updated_at: float
+    deadline_at: float = 0.0
 
 
 class StateStore:
@@ -50,7 +51,8 @@ class StateStore:
                 status TEXT NOT NULL DEFAULT 'active',
                 summary TEXT NOT NULL DEFAULT '',
                 created_at REAL NOT NULL,
-                updated_at REAL NOT NULL
+                updated_at REAL NOT NULL,
+                deadline_at REAL NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS kv_state (
@@ -60,6 +62,10 @@ class StateStore:
             );
             """
         )
+        # Migrate older databases that lack deadline_at
+        cols = {row[1] for row in cur.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "deadline_at" not in cols:
+            cur.execute("ALTER TABLE tasks ADD COLUMN deadline_at REAL NOT NULL DEFAULT 0")
         self._conn.commit()
 
     def close(self) -> None:
@@ -99,6 +105,7 @@ class StateStore:
         chat_key: str,
         root_msg_id: int,
         workspace_dir: Path,
+        deadline_at: float = 0.0,
     ) -> TaskRecord:
         now = time.time()
         existing = self._conn.execute(
@@ -109,10 +116,10 @@ class StateStore:
 
         self._conn.execute(
             """
-            INSERT INTO tasks (task_id, chat_key, root_msg_id, workspace_dir, attempts, status, summary, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 0, 'active', '', ?, ?)
+            INSERT INTO tasks (task_id, chat_key, root_msg_id, workspace_dir, attempts, status, summary, created_at, updated_at, deadline_at)
+            VALUES (?, ?, ?, ?, 0, 'active', '', ?, ?, ?)
             """,
-            (task_id, chat_key, root_msg_id, str(workspace_dir), now, now),
+            (task_id, chat_key, root_msg_id, str(workspace_dir), now, now, deadline_at),
         )
         self._conn.commit()
         row = self._conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
@@ -124,6 +131,18 @@ class StateStore:
             """
             SELECT * FROM tasks
             WHERE chat_key = ? AND updated_at >= ? AND status IN ('active', 'retrying')
+            ORDER BY updated_at DESC LIMIT 1
+            """,
+            (chat_key, cutoff),
+        ).fetchone()
+        return self._row_to_task(row) if row else None
+
+    def get_latest_task(self, chat_key: str, max_age_seconds: int = 3600) -> Optional[TaskRecord]:
+        cutoff = time.time() - max_age_seconds
+        row = self._conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE chat_key = ? AND updated_at >= ?
             ORDER BY updated_at DESC LIMIT 1
             """,
             (chat_key, cutoff),
@@ -173,4 +192,5 @@ class StateStore:
             summary=str(row["summary"]),
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
+            deadline_at=float(row["deadline_at"]) if "deadline_at" in row.keys() else 0.0,
         )
