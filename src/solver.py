@@ -26,6 +26,7 @@ class TaskContext:
     workspace_dir: Path
     attempt_number: int = 1
     student_identity: str = ""
+    is_edit: bool = False
 
 
 @dataclass
@@ -132,6 +133,7 @@ class AutonomousSolver:
         user_payload = {
             "task_id": ctx.task_id,
             "source_chat": ctx.source_chat,
+            "is_edit": ctx.is_edit,
             "attempt_number": ctx.attempt_number,
             "student_identity": ctx.student_identity,
             "p2_group_configured": self.settings.p2_group_id is not None,
@@ -141,16 +143,21 @@ class AutonomousSolver:
             "recent_chat_context": ctx.recent_history,
         }
 
+        event_intro = (
+            "An existing Telegram message from @tdsiitmbot was EDITED. Compare the updated text and attachments "
+            "with recent context. If task requirements changed and action is required, recompute, verify with code, "
+            "and submit the updated answer. If the edit is purely informational or needs no reply, finish silently.\n\n"
+            if ctx.is_edit
+            else "A new Telegram event arrived. Inspect the payload below, use tools as needed, "
+            "verify your answer with code before submitting, send the reply if action is required, "
+            "wait briefly and check @tdsiitmbot feedback to retry if rejected, then give a concise final summary.\n\n"
+        )
+
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             {
                 "role": "user",
-                "content": (
-                    "A new Telegram event arrived. Inspect the payload below, use tools as needed, "
-                    "verify your answer with code before submitting, send the reply if action is required, "
-                    "wait briefly and check @tdsiitmbot feedback to retry if rejected, then give a concise final summary.\n\n"
-                    + json.dumps(user_payload, ensure_ascii=False, indent=2)
-                ),
+                "content": event_intro + json.dumps(user_payload, ensure_ascii=False, indent=2),
             },
         ]
 

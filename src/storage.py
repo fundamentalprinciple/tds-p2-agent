@@ -21,6 +21,16 @@ class TaskRecord:
     deadline_at: float = 0.0
 
 
+@dataclass
+class MessageRevision:
+    chat_id: int
+    msg_id: int
+    content_hash: str
+    edit_count: int
+    last_edit_at: float
+    updated_at: float
+
+
 class StateStore:
     """SQLite persistence for message deduplication, active tasks, retry counts, and runtime flags."""
 
@@ -60,6 +70,16 @@ class StateStore:
                 value TEXT NOT NULL,
                 updated_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS edited_messages (
+                chat_id INTEGER NOT NULL,
+                msg_id INTEGER NOT NULL,
+                content_hash TEXT NOT NULL,
+                edit_count INTEGER NOT NULL DEFAULT 0,
+                last_edit_at REAL NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (chat_id, msg_id)
+            );
             """
         )
         # Migrate older databases that lack deadline_at
@@ -84,6 +104,71 @@ class StateStore:
             (chat_id, msg_id, time.time()),
         )
         self._conn.commit()
+
+    def get_message_revision(self, chat_id: int, msg_id: int) -> Optional[MessageRevision]:
+        row = self._conn.execute(
+            "SELECT * FROM edited_messages WHERE chat_id = ? AND msg_id = ?",
+            (chat_id, msg_id),
+        ).fetchone()
+        if not row:
+            return None
+        return MessageRevision(
+            chat_id=int(row["chat_id"]),
+            msg_id=int(row["msg_id"]),
+            content_hash=str(row["content_hash"]),
+            edit_count=int(row["edit_count"]),
+            last_edit_at=float(row["last_edit_at"]),
+            updated_at=float(row["updated_at"]),
+        )
+
+    def is_revision_handled(self, chat_id: int, msg_id: int, content_hash: str) -> bool:
+        row = self._conn.execute(
+            "SELECT content_hash FROM edited_messages WHERE chat_id = ? AND msg_id = ?",
+            (chat_id, msg_id),
+        ).fetchone()
+        return row is not None and str(row["content_hash"]) == content_hash
+
+    def record_message_revision(
+        self,
+        chat_id: int,
+        msg_id: int,
+        content_hash: str,
+        is_edit: bool = False,
+        edit_at: float = 0.0,
+    ) -> int:
+        now = time.time()
+        existing = self._conn.execute(
+            "SELECT content_hash, edit_count FROM edited_messages WHERE chat_id = ? AND msg_id = ?",
+            (chat_id, msg_id),
+        ).fetchone()
+        if existing is None:
+            edit_count = 1 if is_edit else 0
+            self._conn.execute(
+                """
+                INSERT INTO edited_messages (chat_id, msg_id, content_hash, edit_count, last_edit_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (chat_id, msg_id, content_hash, edit_count, edit_at, now),
+            )
+            self._conn.commit()
+            return edit_count
+
+        prev_hash = str(existing["content_hash"])
+        prev_count = int(existing["edit_count"])
+        if prev_hash == content_hash:
+            return prev_count
+
+        new_count = prev_count + 1
+        self._conn.execute(
+            """
+            UPDATE edited_messages
+            SET content_hash = ?, edit_count = ?, last_edit_at = ?, updated_at = ?
+            WHERE chat_id = ? AND msg_id = ?
+            """,
+            (content_hash, new_count, edit_at, now, chat_id, msg_id),
+        )
+        self._conn.commit()
+        return new_count
 
     def get_kv(self, key: str, default: Optional[str] = None) -> Optional[str]:
         row = self._conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
@@ -171,6 +256,17 @@ class StateStore:
             WHERE task_id = ?
             """,
             (status, summary, summary, time.time(), task_id),
+        )
+        self._conn.commit()
+
+    def get_task(self, task_id: str) -> Optional[TaskRecord]:
+        row = self._conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        return self._row_to_task(row) if row else None
+
+    def update_task_deadline(self, task_id: str, deadline_at: float) -> None:
+        self._conn.execute(
+            "UPDATE tasks SET deadline_at = ?, updated_at = ? WHERE task_id = ?",
+            (deadline_at, time.time(), task_id),
         )
         self._conn.commit()
 
