@@ -85,6 +85,13 @@ class StateStore:
         )
         self._conn.commit()
 
+    def max_processed_msg_id(self, chat_id: int) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(msg_id), 0) AS max_id FROM processed_messages WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchone()
+        return int(row["max_id"]) if row else 0
+
     def get_kv(self, key: str, default: Optional[str] = None) -> Optional[str]:
         row = self._conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
         return str(row["value"]) if row else default

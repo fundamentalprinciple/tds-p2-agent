@@ -113,6 +113,7 @@ class TelegramAgentRunner:
             "p2_group": asyncio.Lock(),
         }
         self._buckets: dict[str, _DebounceBucket] = {}
+        self._catchup_task: Optional[asyncio.Task[Any]] = None
 
     @property
     def paused(self) -> bool:
@@ -182,14 +183,137 @@ class TelegramAgentRunner:
             f"Send /help here in Saved Messages for remote controls."
         )
 
+        if self._catchup_task and not self._catchup_task.done():
+            self._catchup_task.cancel()
+        self._catchup_task = asyncio.create_task(self._catchup_missed_messages())
+
     async def run_until_disconnected(self) -> None:
         await self.client.run_until_disconnected()
 
     async def stop(self) -> None:
+        if self._catchup_task and not self._catchup_task.done():
+            self._catchup_task.cancel()
+            try:
+                await self._catchup_task
+            except asyncio.CancelledError:
+                pass
         for bucket in self._buckets.values():
             if bucket.timer_task and not bucket.timer_task.done():
                 bucket.timer_task.cancel()
         await self.client.disconnect()
+
+    async def _collect_missed_bot_messages(
+        self,
+        entity: Any,
+        chat_id: int,
+        chat_label: str,
+    ) -> list[Message]:
+        """Fetch recent history and return unanswered, in-window, unprocessed bot messages in chronological order."""
+        msgs = await self.client.get_messages(entity, limit=self.settings.catchup_message_limit)
+        ordered = list(reversed(msgs or []))
+
+        last_me_msg_id: Optional[int] = max(
+            (int(m.id) for m in ordered if m.sender_id == self.me_id),
+            default=None,
+        )
+        now_utc = datetime.now(timezone.utc)
+        max_age = self.settings.catchup_max_age_seconds
+
+        bot_msg_count = 0
+        already_processed = 0
+        skipped_answered = 0
+        skipped_stale = 0
+        candidates: list[Message] = []
+
+        for m in ordered:
+            if m.sender_id != self.bot_id:
+                continue
+            bot_msg_count += 1
+            msg_id = int(m.id)
+
+            if self.store.is_processed(chat_id, msg_id):
+                already_processed += 1
+                continue
+
+            if last_me_msg_id is not None and msg_id <= last_me_msg_id:
+                self.store.mark_processed(chat_id, msg_id)
+                skipped_answered += 1
+                continue
+
+            msg_dt: Optional[datetime] = None
+            if isinstance(m.date, datetime):
+                msg_dt = m.date.replace(tzinfo=timezone.utc) if m.date.tzinfo is None else m.date.astimezone(timezone.utc)
+
+            if msg_dt is None or (now_utc - msg_dt).total_seconds() > max_age:
+                self.store.mark_processed(chat_id, msg_id)
+                skipped_stale += 1
+                continue
+
+            candidates.append(m)
+
+        logger.info(
+            "Catch-up scan (%s): scanned=%d, bot_msgs=%d, already_processed=%d, "
+            "skipped_answered=%d, skipped_stale=%d, queued=%d",
+            chat_label,
+            len(ordered),
+            bot_msg_count,
+            already_processed,
+            skipped_answered,
+            skipped_stale,
+            len(candidates),
+        )
+        return candidates
+
+    async def _catchup_missed_messages(self) -> None:
+        """Replay recent missed @tdsiitmbot messages after restart without blocking startup."""
+        if not self.settings.catchup_enabled:
+            logger.info("Startup catch-up disabled (CATCHUP_ENABLED=false); skipping.")
+            return
+        if self.paused:
+            logger.info("Agent is paused; skipping startup catch-up without marking messages processed.")
+            return
+        if self.settings.catchup_message_limit <= 0:
+            logger.info("Startup catch-up message limit <= 0; skipping.")
+            return
+
+        try:
+            bot_batch: list[Message] = []
+            if self.bot_entity is not None and self.bot_id:
+                bot_batch = await self._collect_missed_bot_messages(
+                    entity=self.bot_entity,
+                    chat_id=self.bot_id,
+                    chat_label=f"@{self.settings.bot_username} DM",
+                )
+
+            group_batch: list[Message] = []
+            if self.p2_group_entity is not None and self.p2_group_id is not None and self.group_auto_reply:
+                group_batch = await self._collect_missed_bot_messages(
+                    entity=self.p2_group_entity,
+                    chat_id=self.p2_group_id,
+                    chat_label="P2 group",
+                )
+
+            summary_lines: list[str] = []
+            if bot_batch:
+                summary_lines.append(f"- DM (@{self.settings.bot_username}): {len(bot_batch)} missed message(s)")
+            if group_batch:
+                summary_lines.append(f"- P2 group: {len(group_batch)} missed message(s)")
+
+            if summary_lines:
+                await self._notify_saved_messages(
+                    "Startup catch-up replaying missed bot messages:\n" + "\n".join(summary_lines)
+                )
+
+            # Pass directly to batch processors without holding _chat_locks (they acquire the locks themselves).
+            if bot_batch:
+                await self._process_bot_batch(bot_batch)
+            if group_batch:
+                await self._process_group_batch(group_batch)
+        except asyncio.CancelledError:
+            logger.debug("Startup catch-up task cancelled.")
+            raise
+        except Exception as exc:
+            logger.exception("Startup catch-up failed: %s", exc)
 
     def _register_handlers(self) -> None:
         @self.client.on(events.NewMessage(chats=[self.bot_entity], incoming=True))
